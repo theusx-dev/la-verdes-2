@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>xverdes</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<section id="auth" class="panel">
+  <h1>x<b>verdes</b></h1>
+  <p>Batalha de tornados ao vivo. Cresça, engula e suba de liga.</p>
+  <form id="authForm">
+    <input id="name" placeholder="Nome de jogador" maxlength="16" autocomplete="username" required>
+    <input id="pass" type="password" placeholder="Senha (6+)" maxlength="64" autocomplete="current-password" required>
+    <button value="login">Entrar</button>
+    <button value="register" class="alt">Criar conta</button>
+  </form>
+  <small>Use uma senha que você não usa em outro lugar.</small>
+</section>
+
+<section id="menu" class="panel wide" hidden>
+  <header><h1>x<b>verdes</b></h1><div id="stats"></div></header>
+  <div class="league"><div><i id="bar"></i></div><small id="next"></small></div>
+  <div class="modes">
+    <button id="casual">Casual<small>Arena aberta, até 12 jogadores</small></button>
+    <button id="ranked">Ranqueado<small>1v1 valendo pontos</small></button>
+  </div>
+  <div id="mission"></div>
+  <nav>
+    <button data-tab="friends" class="on">Amigos</button>
+    <button data-tab="skins">Skins</button>
+    <button data-tab="top">Ranking</button>
+  </nav>
+  <div id="friends" class="tab">
+    <form id="addForm"><input id="friendName" placeholder="Nome do amigo" maxlength="16"><button>Adicionar</button></form>
+    <ul id="requests"></ul>
+    <ul id="friendList"></ul>
+  </div>
+  <div id="skins" class="tab" hidden></div>
+  <ol id="top" class="tab" hidden></ol>
+</section>
+
+<section id="queue" class="panel" hidden>
+  <h2>Procurando oponente…</h2>
+  <p>A partida começa quando outra pessoa entrar na fila.</p>
+  <button id="cancel">Cancelar</button>
+</section>
+
+<section id="result" class="panel" hidden>
+  <h2 id="resultTitle"></h2>
+  <p id="resultText"></p>
+  <button id="back">Voltar ao menu</button>
+</section>
+
+<div id="hud" hidden>
+  <div id="info"></div>
+  <canvas id="radar" width="150" height="150"></canvas>
+  <div id="board"></div>
+  <div id="feed"></div>
+  <div id="big"></div>
+  <button id="exit">Sair</button>
+  <div id="emotes"></div>
+  <div id="skills">
+    <button id="dash">Arrancada<small>Espaço</small></button>
+    <button id="pull">Vórtice<small>E</small></button>
+  </div>
+  <div id="stick"><i></i></div>
+</div>
+<div id="labels"></div>
+<div id="corner"><button id="helpBtn" title="Como jogar">?</button><button id="sound" title="Som">🔊</button></div>
+<section id="help" class="panel" hidden>
+  <h2>Como jogar</h2>
+  <ul>
+    <li>🕹️ Mova com WASD, setas ou o controle na tela</li>
+    <li>🌳 Absorva objetos para crescer</li>
+    <li>🌪️ Engula tornados 15% menores que você</li>
+    <li>⚡ Espaço: arrancada. E: vórtice</li>
+    <li>🟡 Turbo · 🔵 Escudo · 🟣 Ímã</li>
+  </ul>
+  <button id="helpClose">Entendi</button>
+</section>
+<div id="invite" hidden><span></span><button id="yes">Aceitar</button><button id="no" class="alt">Recusar</button></div>
+<div id="toast" hidden></div>
+<script type="module" src="/game.js"></script>
+</body>
+</html>
