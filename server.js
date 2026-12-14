@@ -16,40 +16,119 @@ const DATA = process.env.DATA_FILE || path.join(process.pkg ? path.dirname(proce
 
 /* ---------- contas ---------- */
 let db = { users: {} };
-try { db = JSON.parse(fs.readFileSync(DATA, 'utf8')); }
-catch (e) { if (e.code !== 'ENOENT') { console.error('data.json ilegivel, abortando para nao apagar contas', e); process.exit(1); } }
-let dirty = false;
-function save() {
-  if (!dirty) return;
-  dirty = false;
-  fs.writeFileSync(DATA + '.tmp', JSON.stringify(db));
-  fs.renameSync(DATA + '.tmp', DATA);
+const changed = new Set(); // contas que precisam ser salvas
+const mark = k => changed.add(k);
+let pool = null, saving = false;
+
+async function load() {
+  if (process.env.DATABASE_URL) {
+    const { Pool } = require('pg');
+    pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 3 });
+    pool.on('error', e => console.error('banco:', e.message));
+    await pool.query('CREATE TABLE IF NOT EXISTS xv_users (key text PRIMARY KEY, data jsonb NOT NULL)');
+    for (const row of (await pool.query('SELECT key, data FROM xv_users')).rows) db.users[row.key] = row.data;
+    console.log('Banco de dados conectado');
+  } else {
+    try { db = JSON.parse(fs.readFileSync(DATA, 'utf8')); }
+    catch (e) { if (e.code !== 'ENOENT') throw new Error('data.json ilegivel, parando para nao apagar contas: ' + e.message); }
+  }
+  Object.values(db.users).forEach(upgrade);
+}
+async function save() {
+  if (!changed.size || saving) return;
+  saving = true;
+  const keys = [...changed];
+  changed.clear();
+  try {
+    if (pool) {
+      for (const k of keys)
+        await pool.query('INSERT INTO xv_users (key, data) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET data = $2', [k, JSON.stringify(db.users[k])]);
+    } else {
+      fs.writeFileSync(DATA + '.tmp', JSON.stringify(db));
+      fs.renameSync(DATA + '.tmp', DATA);
+    }
+  } catch (e) { keys.forEach(mark); console.error('erro ao salvar:', e.message); }
+  saving = false;
 }
 setInterval(save, 3000);
-for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => { save(); process.exit(0); });
+for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, async () => {
+  while (saving) await new Promise(r => setTimeout(r, 100));
+  await save();
+  process.exit(0);
+});
 
-const SKINS = { poeira: 0, oceano: 60, floresta: 120, lava: 250, neon: 400, galaxia: 700, ouro: 1200, xverde: 2000 };
+// preco na loja; null = so em caixas ou no passe
+const SKINS = { poeira: 0, oceano: 60, floresta: 120, lava: 250, neon: 400, galaxia: 700, ouro: 1200, xverde: 2000,
+  menta: null, rosa: null, carvao: null, gelo: null, toxico: null, brasa: null, tempestade: null, arcoiris: null, campeao: null };
+const BOX_PRICE = 150;
+const BOX = [ // raridade, chance %, skins
+  ['Comum', 60, ['menta', 'rosa', 'carvao']], ['Rara', 28, ['gelo', 'toxico']], ['Épica', 10, ['brasa', 'tempestade']], ['Lendária', 2, ['arcoiris']]
+];
+const PASS_XP = 100, PASS_MAX = 20;
+const passReward = level => level === PASS_MAX ? { skin: 'campeao' } : level % 5 === 0 ? { box: 1 } : { coins: 30 + level * 5 };
+const MISSIONS = [
+  { id: 'eat', text: 'Absorva 100 objetos', goal: 100, coins: 50, xp: 40 }, { id: 'kill', text: 'Engula 3 tornados', goal: 3, coins: 60, xp: 50 },
+  { id: 'play', text: 'Jogue 5 partidas', goal: 5, coins: 40, xp: 40 }, { id: 'win', text: 'Vença 1 partida com jogadores', goal: 1, coins: 60, xp: 60 },
+  { id: 'house', text: 'Engula 10 casas', goal: 10, coins: 50, xp: 50 }, { id: 'skill', text: 'Use habilidades 20 vezes', goal: 20, coins: 30, xp: 30 }
+];
+function upgrade(u) {
+  u.xp ||= 0; u.boxes ||= 0; u.level ||= 0;
+  if (!u.missions) u.missions = { day: '', list: [] };
+  delete u.daily;
+}
 const hash = (pass, salt) => crypto.scryptSync(pass, salt, 32).toString('hex');
 const sha = t => crypto.createHash('sha256').update(t).digest('hex');
 const today = () => new Date().toISOString().slice(0, 10);
 const get = k => Object.prototype.hasOwnProperty.call(db.users, k) ? db.users[k] : null;
 
-function daily(u) {
-  if (!u.daily || u.daily.day !== today()) u.daily = { day: today(), eaten: 0, done: false };
-  return u.daily;
+function missions(u) {
+  if (u.missions.day !== today()) {
+    const pool3 = [...MISSIONS].sort(() => Math.random() - 0.5).slice(0, 3);
+    u.missions = { day: today(), list: pool3.map(m => ({ id: m.id, n: 0 })) };
+  }
+  return u.missions.list;
 }
 const online = new Map(); // key -> ws
 
 function profile(k) {
   const u = get(k);
-  return { name: u.name, coins: u.coins, skins: u.skins, skin: u.skin, elo: u.elo, wins: u.wins, losses: u.losses, daily: daily(u) };
+  const list = missions(u).map(x => { const d = MISSIONS.find(m => m.id === x.id); return { ...d, n: Math.min(x.n, d.goal) }; });
+  return { name: u.name, coins: u.coins, skins: u.skins, skin: u.skin, elo: u.elo, wins: u.wins, losses: u.losses, xp: u.xp, level: u.level, boxes: u.boxes, missions: list };
 }
 const card = k => ({ name: get(k).name, elo: get(k).elo, online: online.has(k), playing: !!online.get(k)?.room });
 function sendMe(k) {
   const ws = online.get(k), u = get(k);
   if (!ws) return;
   const top = Object.keys(db.users).sort((a, b) => db.users[b].elo - db.users[a].elo).slice(0, 10).map(card);
-  send(ws, { t: 'me', me: profile(k), friends: u.friends.map(card), requests: u.requests.map(card), top });
+  const party = ws.party ? ws.party.map(w => get(w.key).name) : [];
+  send(ws, {
+    t: 'me', me: profile(k), friends: u.friends.map(card), requests: u.requests.map(card), top, party,
+    boxInfo: { price: BOX_PRICE, odds: BOX }, pass: Array.from({ length: PASS_MAX }, (_, i) => passReward(i + 1))
+  });
+}
+function addXp(k, xp) {
+  const u = get(k);
+  u.xp += xp;
+  while (u.level < PASS_MAX && u.xp >= (u.level + 1) * PASS_XP) {
+    const r = passReward(++u.level);
+    if (r.coins) u.coins += r.coins;
+    if (r.box) u.boxes += r.box;
+    if (r.skin && !u.skins.includes(r.skin)) u.skins.push(r.skin);
+    if (online.has(k)) toast(online.get(k), `Passe: nível ${u.level} liberado!`);
+  }
+  mark(k);
+}
+function progress(k, id, n = 1) {
+  const u = get(k), x = missions(u).find(m => m.id === id);
+  if (!x) return;
+  const d = MISSIONS.find(m => m.id === id);
+  if (x.n >= d.goal) return;
+  x.n += n;
+  mark(k);
+  if (x.n >= d.goal) {
+    u.coins += d.coins; addXp(k, d.xp);
+    if (online.has(k)) toast(online.get(k), `Missão completa: +${d.coins} moedas`);
+  }
 }
 const notifyFriends = k => get(k)?.friends.forEach(sendMe);
 const send = (ws, m) => ws.readyState === 1 && ws.send(JSON.stringify(m));
@@ -59,6 +138,9 @@ const toast = (ws, msg) => send(ws, { t: 'toast', msg });
 const TICK = 1 / 30;
 const rooms = new Set();
 let rankedQueue = [];
+const teamQueue = { t2: [], t3: [] }; // cada entrada e um grupo de jogadores
+const MAPS = ['campo', 'cidade', 'deserto', 'neve', 'vulcao'];
+const TEAM_MODES = ['t2', 't3'];
 let nextId = 1;
 const rand = (a, b) => a + Math.random() * (b - a);
 
@@ -69,100 +151,166 @@ function spawnPoint(r) {
 // tipo: 0 arbusto, 1 arvore, 2 carro, 3 casa | power: 4 turbo, 5 escudo, 6 ima
 const MIN_R = [0, 2.2, 3.4, 5];
 const VALUE = [0.5, 1.4, 3, 7];
-function makeItem(radius) {
+function makeItem(radius, map) {
   const p = spawnPoint(radius), n = Math.random();
-  const type = n < 0.55 ? 0 : n < 0.8 ? 1 : n < 0.91 ? 2 : n < 0.97 ? 3 : 4 + Math.floor(Math.random() * 3);
+  const cut = map === 'cidade' ? [0.3, 0.42, 0.67, 0.96] : [0.55, 0.8, 0.91, 0.97]; // cidade: mais carros e casas
+  const type = n < cut[0] ? 0 : n < cut[1] ? 1 : n < cut[2] ? 2 : n < cut[3] ? 3 : 4 + Math.floor(Math.random() * 3);
   return { id: nextId++, type, x: +p.x.toFixed(1), z: +p.z.toFixed(1) };
 }
 
+const RULES = {
+  casual: { size: 100, time: Infinity, wait: 0, items: 260 },
+  br: { size: 110, time: 180, wait: 15, items: 280 },
+  ranked: { size: 70, time: 120, wait: 3, items: 150 },
+  duel: { size: 70, time: 120, wait: 3, items: 150 },
+  t2: { size: 90, time: 150, wait: 3, items: 220 },
+  t3: { size: 100, time: 180, wait: 3, items: 260 }
+};
 function createRoom(mode) {
-  const size = mode === 'ranked' ? 70 : 100;
-  const room = { mode, size, zone: size, time: mode === 'casual' ? Infinity : 120, wait: mode === 'casual' ? 0 : 3, players: new Map(), items: new Map(), n: 0, over: false };
-  for (let i = 0; i < (mode === 'ranked' ? 150 : 260); i++) { const it = makeItem(size); room.items.set(it.id, it); }
+  const r = RULES[mode], map = MAPS[Math.floor(Math.random() * MAPS.length)];
+  const room = { mode, map, size: r.size, zone: r.size, time: r.time, wait: r.wait, max: r.items, players: new Map(), items: new Map(), started: false, over: false, pending: [], meteors: [], clones: [], giant: null, nextEvent: 25 };
+  for (let i = 0; i < r.items; i++) { const it = makeItem(r.size, map); room.items.set(it.id, it); }
   rooms.add(room);
   return room;
 }
 
+const TIMERS = ['shield', 'turbo', 'magnet', 'pulling', 'stun', 'air', 'cd_dash', 'cd_pull', 'cd_zap', 'cd_clone', 'cd_jump'];
 function spawn(p, room) {
-  Object.assign(p, spawnPoint(room.zone * 0.8), { r: 1.5, vx: 0, vz: 0, alive: true, shield: 3, turbo: 0, magnet: 0, dash: 0, pull: 0, dead: 0, pulling: 0 });
+  Object.assign(p, spawnPoint(room.zone * 0.8), { r: 1.5, vx: 0, vz: 0, alive: true, dead: 0 });
+  for (const k of TIMERS) p[k] = 0;
+  p.shield = 3;
 }
 
-function join(ws, room) {
+function join(ws, room, team) {
   leave(ws);
-  const p = { id: nextId++, ws, key: ws.key, ix: 0, iz: 0, coins: 0, kills: 0 };
+  const p = { id: nextId++, ws, key: ws.key, ix: 0, iz: 0, coins: 0, kills: 0, played: 0, eaten: 0 };
+  p.team = team ?? p.id;
   spawn(p, room);
-  if (room.mode !== 'casual') { // lados opostos
-    const side = room.players.size ? 1 : -1;
-    p.x = side * room.size * 0.5; p.z = 0;
-  }
+  if (room.mode === 'ranked' || room.mode === 'duel') { p.x = (room.players.size ? 1 : -1) * room.size * 0.5; p.z = 0; }
+  if (team != null) { p.x = (team ? 1 : -1) * room.size * 0.5; p.z = ([...room.players.values()].filter(o => o.team === team).length - 1) * 8; }
   room.players.set(p.id, p);
   ws.room = room; ws.player = p;
-  send(ws, { t: 'joined', id: p.id, mode: room.mode, size: room.size, items: [...room.items.values()] });
+  send(ws, { t: 'joined', id: p.id, mode: room.mode, map: room.map, size: room.size, team: p.team, items: [...room.items.values()] });
   notifyFriends(ws.key);
 }
 
-function leave(ws) {
+function unqueue(ws) {
   rankedQueue = rankedQueue.filter(w => w !== ws);
+  for (const m of Object.keys(teamQueue)) teamQueue[m] = teamQueue[m].filter(g => !g.includes(ws));
+}
+const aliveTeams = room => new Set([...room.players.values()].filter(p => p.alive).map(p => p.team));
+
+function leave(ws) {
+  unqueue(ws);
   const room = ws.room, p = ws.player;
   if (!room) return;
   room.players.delete(p.id);
   ws.room = ws.player = null;
-  reward(p);
-  // sair no meio de um duelo conta como derrota
-  if (room.mode !== 'casual' && !room.over && room.players.size === 1) finish(room, [...room.players.values()][0], p);
+  reward(p, false);
+  const left = [...room.players.values()];
+  // sair no meio de uma partida pode dar a vitoria a quem ficou
+  if (room.mode !== 'casual' && !room.over && left.length) {
+    const playingNow = room.started || room.mode !== 'br';
+    if (playingNow && new Set(left.map(o => o.team)).size === 1) finish(room, left, p);
+  }
   if (!room.players.size) rooms.delete(room);
   notifyFriends(ws.key);
   sendMe(ws.key);
 }
 
-function reward(p) {
-  const u = get(p.key);
-  const c = Math.floor(p.coins);
-  if (c > 0) { u.coins += c; p.coins -= c; dirty = true; }
+function reward(p, won) {
+  const u = get(p.key), c = Math.floor(p.coins);
+  if (c > 0) { u.coins += c; p.coins -= c; mark(p.key); }
+  if (p.rewarded) return;
+  p.rewarded = true;
+  if (p.played < 20 && !won) return; // evita farmar entrando e saindo
+  progress(p.key, 'play');
+  addXp(p.key, 20 + p.kills * 5 + (won ? 30 : 0) + Math.min(30, Math.floor(p.eaten / 5)));
 }
 
-function eatProgress(p, n) {
-  const u = get(p.key), d = daily(u);
-  d.eaten += n; dirty = true;
-  if (!d.done && d.eaten >= 100) { d.done = true; u.coins += 50; toast(p.ws, 'Missao diaria completa: +50 moedas'); }
-}
-
-function finish(room, winner, loser) {
+function finish(room, winners, leaver) {
   room.over = true;
   let delta = 0;
-  if (winner) {
-    const w = get(winner.key), l = loser && get(loser.key);
-    if (room.mode === 'ranked' && l) {
+  if (room.mode === 'ranked' && winners.length === 1) {
+    const loser = leaver || [...room.players.values()].find(p => p !== winners[0]);
+    if (loser) {
+      const w = get(winners[0].key), l = get(loser.key);
       delta = Math.max(1, Math.round(32 * (1 - 1 / (1 + 10 ** ((l.elo - w.elo) / 400)))));
       w.elo += delta; l.elo = Math.max(0, l.elo - delta);
       w.wins++; l.losses++;
+      mark(winners[0].key); mark(loser.key);
+      if (leaver) sendMe(loser.key);
     }
-    w.coins += room.mode === 'ranked' ? 40 : 10;
-    dirty = true;
   }
-  for (const p of room.players.values()) reward(p);
-  const msg = { t: 'over', mode: room.mode, winner: winner ? get(winner.key).name : null, delta };
+  const bonus = { ranked: 40, br: 60, t2: 30, t3: 30, duel: 10, casual: 0 }[room.mode];
+  for (const p of winners) {
+    get(p.key).coins += bonus; mark(p.key);
+    progress(p.key, 'win');
+  }
+  const names = winners.map(p => get(p.key).name).join(', ');
   for (const p of [...room.players.values()]) {
-    send(p.ws, { ...msg, won: p === winner });
+    const won = winners.includes(p);
+    reward(p, won);
+    send(p.ws, { t: 'over', mode: room.mode, winner: names || null, delta, won });
     p.ws.room = p.ws.player = null;
     notifyFriends(p.key); sendMe(p.key);
   }
-  if (loser && online.has(loser.key) && !room.players.has(loser.id)) sendMe(loser.key);
   room.players.clear();
   rooms.delete(room);
 }
 
+function shrink(p, factor) {
+  if (p.shield > 0 || p.air > 0) return;
+  p.r = Math.max(1, p.r * factor);
+}
+
+function worldEvents(room, list, dt, events) {
+  if (room.mode !== 'casual' && room.mode !== 'br') return;
+  room.nextEvent -= dt;
+  if (room.nextEvent <= 0) {
+    room.nextEvent = 35;
+    if (Math.random() < 0.5) {
+      events.push({ e: 'alert', msg: '☄️ Chuva de meteoros!' });
+      for (let i = 0; i < 14; i++) {
+        const target = i < list.length ? list[i] : spawnPoint(room.zone);
+        room.meteors.push({ x: target.x, z: target.z, t: 2 + Math.random() * 3 });
+        events.push({ e: 'mark', x: target.x, z: target.z, t: room.meteors.at(-1).t });
+      }
+    } else {
+      events.push({ e: 'alert', msg: '🌪️ Tornado gigante chegando!' });
+      const a = rand(0, Math.PI * 2), d = room.zone;
+      room.giant = { x: Math.cos(a) * d, z: Math.sin(a) * d, vx: -Math.cos(a) * d / 8, vz: -Math.sin(a) * d / 8, t: 16 };
+    }
+  }
+  for (const m of room.meteors) {
+    m.t -= dt;
+    if (m.t <= 0) for (const p of list) if (p.alive && Math.hypot(p.x - m.x, p.z - m.z) < 6 + p.r * 0.5) shrink(p, 0.75);
+  }
+  room.meteors = room.meteors.filter(m => m.t > 0);
+  const g = room.giant;
+  if (g) {
+    g.t -= dt; g.x += g.vx * dt; g.z += g.vz * dt;
+    for (const p of list) if (p.alive && Math.hypot(p.x - g.x, p.z - g.z) < 9 + p.r) shrink(p, 1 - dt * 0.3);
+    if (g.t <= 0) room.giant = null;
+  }
+}
+
 function step(room, dt) {
-  const events = [];
-  if (room.wait > 0) { room.wait -= dt; return events; }
+  const events = [], list = [...room.players.values()];
+  if (room.wait > 0) {
+    if (room.mode !== 'br' || list.length >= 2) room.wait -= dt;
+    else room.wait = RULES.br.wait;
+    return events;
+  }
+  room.started = true;
   room.time -= dt;
-  if (room.mode !== 'casual') room.zone = room.size * Math.max(0.2, Math.min(1, room.time / 100));
-  const list = [...room.players.values()];
+  if (room.mode !== 'casual') room.zone = room.size * Math.max(0.2, Math.min(1, room.time / (RULES[room.mode].time * 0.85)));
 
   for (const p of list) {
+    p.played += dt;
     if (!p.alive) { p.dead -= dt; if (p.dead <= 0 && room.mode === 'casual') spawn(p, room); continue; }
-    for (const k of ['shield', 'turbo', 'magnet', 'dash', 'pull', 'pulling']) p[k] = Math.max(0, p[k] - dt);
-    const speed = (26 - Math.min(p.r, 12)) * (p.turbo > 0 ? 1.6 : 1);
+    for (const k of TIMERS) p[k] = Math.max(0, p[k] - dt);
+    const speed = (26 - Math.min(p.r, 12)) * (p.turbo > 0 ? 1.6 : 1) * (p.stun > 0 ? 0 : 1);
     const ease = Math.min(1, dt * 5);
     p.vx += (p.ix * speed - p.vx) * ease;
     p.vz += (p.iz * speed - p.vz) * ease;
@@ -172,6 +320,7 @@ function step(room, dt) {
       if (room.mode === 'casual') { p.x *= room.zone / d; p.z *= room.zone / d; }
       else p.r = Math.max(1, p.r - dt * 0.8); // fora da zona voce encolhe
     }
+    if (p.air > 0) continue; // pulando
     const reach = p.r * (p.magnet > 0 ? 3 : 1.2) + (p.pulling > 0 ? 9 : 0);
     let ate = 0;
     for (const it of room.items.values()) {
@@ -184,15 +333,21 @@ function step(room, dt) {
       else if (it.type === 6) p.magnet = 8;
       else {
         p.r = Math.min(18, Math.sqrt(p.r * p.r + VALUE[it.type]));
-        p.coins += VALUE[it.type] * 0.2; ate++;
+        p.coins += VALUE[it.type] * 0.2; ate++; p.eaten++;
+        if (it.type === 3) progress(p.key, 'house');
       }
     }
-    if (ate) eatProgress(p, ate);
+    if (ate) progress(p.key, 'eat', ate);
   }
+
+  worldEvents(room, list, dt, events);
+
+  for (const c of room.clones) { c.t -= dt; c.x += c.vx * dt; c.z += c.vz * dt; }
+  room.clones = room.clones.filter(c => c.t > 0 && !list.some(p => p.alive && p.team !== c.team && Math.hypot(p.x - c.x, p.z - c.z) < p.r + 1));
 
   for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) {
     let a = list[i], b = list[j];
-    if (!a.alive || !b.alive) continue;
+    if (!a.alive || !b.alive || a.air > 0 || b.air > 0 || a.team === b.team) continue;
     if (b.r > a.r) [a, b] = [b, a];
     const d = Math.hypot(a.x - b.x, a.z - b.z);
     if (d > a.r + b.r * 0.3) continue;
@@ -200,6 +355,7 @@ function step(room, dt) {
       b.alive = false; b.dead = 3;
       a.r = Math.min(18, Math.sqrt(a.r * a.r + b.r * b.r * 0.6));
       a.coins += 10; a.kills++;
+      progress(a.key, 'kill');
       events.push({ e: 'kill', a: get(a.key).name, b: get(b.key).name });
     } else { // ricochete
       const nx = (a.x - b.x) / (d || 1), nz = (a.z - b.z) / (d || 1);
@@ -207,45 +363,122 @@ function step(room, dt) {
     }
   }
 
-  while (room.items.size < (room.mode === 'ranked' ? 150 : 260)) {
-    const it = makeItem(room.zone);
+  while (room.items.size < room.max) {
+    const it = makeItem(room.zone, room.map);
     room.items.set(it.id, it);
     events.push({ e: 'new', item: it });
   }
 
   if (room.mode !== 'casual') {
-    const alive = list.filter(p => p.alive);
-    if (alive.length === 1 && list.length === 2) events.push({ e: 'end', w: alive[0], l: list.find(p => !p.alive) });
+    if (aliveTeams(room).size <= 1) events.push({ e: 'end', winners: list.filter(p => aliveTeams(room).has(p.team)) });
     else if (room.time <= 0) {
-      const [w, l] = list.sort((a, b) => b.r - a.r);
-      events.push({ e: 'end', w: Math.abs(w.r - l.r) < 0.05 ? null : w, l });
+      const score = new Map();
+      for (const p of list) if (p.alive) score.set(p.team, (score.get(p.team) || 0) + p.r);
+      const rank = [...score].sort((a, b) => b[1] - a[1]);
+      const tie = Math.abs(rank[0][1] - rank[1][1]) < 0.05;
+      events.push({ e: 'end', winners: tie ? [] : list.filter(p => p.team === rank[0][0]) });
     }
   }
   return events;
 }
 
 let frame = 0;
-setInterval(() => {
+function loop() {
   frame++;
   for (const room of rooms) {
     const events = step(room, TICK);
     const end = events.find(e => e.e === 'end');
-    const out = events.filter(e => e.e !== 'end');
-    room.pending = (room.pending || []).concat(out);
+    room.pending = room.pending.concat(events.filter(e => e.e !== 'end'));
     if (frame % 2 && !end) continue;
+    const now = Date.now();
+    const view = p => ({
+      id: p.id, n: get(p.key).name, skin: get(p.key).skin, team: p.team, x: +p.x.toFixed(2), z: +p.z.toFixed(2), r: +p.r.toFixed(2),
+      a: p.alive, sh: p.shield > 0, pu: p.pulling > 0, st: p.stun > 0, air: +p.air.toFixed(2), k: p.kills, em: p.emoteUntil > now ? p.emote : null
+    });
+    const players = [...room.players.values()].map(view);
+    for (const c of room.clones) players.push({ id: c.id, n: c.n, skin: c.skin, team: c.team, x: +c.x.toFixed(2), z: +c.z.toFixed(2), r: c.r, a: true, clone: true, air: 0, k: 0 });
     const msg = {
       t: 's', zone: +room.zone.toFixed(1), time: room.time === Infinity ? null : Math.ceil(room.time), wait: Math.ceil(Math.max(0, room.wait)),
-      events: room.pending,
-      players: [...room.players.values()].map(p => ({
-        id: p.id, n: get(p.key).name, skin: get(p.key).skin, x: +p.x.toFixed(2), z: +p.z.toFixed(2), r: +p.r.toFixed(2),
-        a: p.alive, sh: p.shield > 0, pu: p.pulling > 0, k: p.kills, dash: Math.ceil(p.dash), pull: Math.ceil(p.pull), em: p.emoteUntil > Date.now() ? p.emote : null
-      }))
+      lobby: room.mode === 'br' && !room.started && room.players.size < 2,
+      giant: room.giant && { x: +room.giant.x.toFixed(1), z: +room.giant.z.toFixed(1) },
+      events: room.pending, players
     };
     room.pending = [];
-    for (const p of room.players.values()) send(p.ws, msg);
-    if (end) finish(room, end.w, end.l);
+    for (const p of room.players.values()) {
+      msg.cd = { dash: Math.ceil(p.cd_dash), pull: Math.ceil(p.cd_pull), zap: Math.ceil(p.cd_zap), clone: Math.ceil(p.cd_clone), jump: Math.ceil(p.cd_jump) };
+      send(p.ws, msg);
+    }
+    if (end) finish(room, end.winners);
   }
-}, TICK * 1000);
+}
+
+function useSkill(room, p, s) {
+  if (!['dash', 'pull', 'zap', 'clone', 'jump'].includes(s) || p['cd_' + s] > 0 || p.stun > 0) return;
+  if (s === 'dash') { p.vx += p.ix * 70; p.vz += p.iz * 70; p.cd_dash = 5; }
+  if (s === 'pull') { p.pulling = 1.5; p.cd_pull = 12; }
+  if (s === 'jump') { p.air = 1.2; p.cd_jump = 8; }
+  if (s === 'clone') {
+    const l = Math.hypot(p.ix, p.iz), a = rand(0, 7);
+    const dx = l > 0.1 ? -p.ix / l : Math.cos(a), dz = l > 0.1 ? -p.iz / l : Math.sin(a);
+    room.clones.push({ id: -(nextId++), n: get(p.key).name, skin: get(p.key).skin, team: p.team, x: p.x, z: p.z, r: +p.r.toFixed(2), vx: dx * 14, vz: dz * 14, t: 4 });
+    p.cd_clone = 14;
+  }
+  if (s === 'zap') {
+    const near = [...room.players.values()].filter(o => o.alive && o.team !== p.team && o.air <= 0)
+      .map(o => [o, Math.hypot(o.x - p.x, o.z - p.z)]).filter(x => x[1] < 25 + p.r).sort((a, b) => a[1] - b[1])[0];
+    if (!near) return toast(p.ws, 'Nenhum inimigo perto');
+    if (near[0].shield <= 0) near[0].stun = 1.5;
+    room.pending.push({ e: 'zap', x: near[0].x, z: near[0].z });
+    p.cd_zap = 10;
+  }
+  progress(p.key, 'skill');
+}
+
+/* ---------- grupos e filas ---------- */
+const partyOf = ws => ws.party || [ws];
+function leaveParty(ws) {
+  const party = ws.party;
+  if (!party) return;
+  party.forEach(unqueue);
+  party.splice(party.indexOf(ws), 1);
+  ws.party = null;
+  if (party.length === 1) party[0].party = null;
+  for (const w of [ws, ...party]) if (w.key) sendMe(w.key);
+}
+// so o lider escolhe o modo; o grupo entra junto
+function leader(ws) {
+  if (ws.party && ws.party[0] !== ws) { toast(ws, 'Só o líder do grupo escolhe o modo'); return false; }
+  if (partyOf(ws).some(w => w !== ws && w.room)) { toast(ws, 'Espere o grupo sair da partida'); return false; }
+  return true;
+}
+function enterOpen(ws, mode, max) {
+  if (!leader(ws)) return;
+  const group = partyOf(ws);
+  if (ws.room?.mode === mode) return;
+  group.forEach(leave);
+  const room = [...rooms].find(r => r.mode === mode && (mode === 'casual' || !r.started) && r.players.size + group.length <= max) || createRoom(mode);
+  group.forEach(w => join(w, room));
+}
+function queueTeam(ws, mode) {
+  if (!leader(ws)) return;
+  const size = mode === 't2' ? 2 : 3, group = [...partyOf(ws)];
+  if (group.length > size) return toast(ws, `Grupo grande demais para ${size}v${size}`);
+  group.forEach(leave);
+  teamQueue[mode].push(group);
+  const teams = [[], []], used = [];
+  for (const g of [...teamQueue[mode]].sort((a, b) => b.length - a.length)) {
+    const t = teams.find(t => t.length + g.length <= size);
+    if (t) { t.push(...g); used.push(g); }
+  }
+  if (teams.every(t => t.length === size)) {
+    teamQueue[mode] = teamQueue[mode].filter(g => !used.includes(g));
+    const room = createRoom(mode);
+    teams.forEach((t, i) => t.forEach(w => join(w, room, i)));
+  } else {
+    const waiting = teamQueue[mode].flat();
+    waiting.forEach(w => send(w, { t: 'queue', text: `${size}v${size}: ${waiting.length}/${size * 2} jogadores na fila` }));
+  }
+}
 
 /* ---------- mensagens ---------- */
 const attempts = new Map(); // ip -> contagem por minuto
@@ -254,7 +487,7 @@ const EMOTES = ['👋', '😂', '😎', '😡', '🌪️', 'GG'];
 
 function login(ws, key, token) {
   const old = online.get(key);
-  if (old && old !== ws) { toast(old, 'Sua conta entrou em outro lugar'); leave(old); old.key = null; old.close(); }
+  if (old && old !== ws) { toast(old, 'Sua conta entrou em outro lugar'); leave(old); leaveParty(old); old.key = null; old.close(); }
   ws.key = key;
   online.set(key, ws);
   if (token) send(ws, { t: 'token', token });
@@ -270,14 +503,15 @@ const handlers = {
     if (get(key) || key in Object.prototype) return toast(ws, 'Esse nome ja existe');
     const salt = crypto.randomBytes(16).toString('hex'), token = crypto.randomBytes(24).toString('hex');
     db.users[key] = { name, salt, pass: hash(pass, salt), token: sha(token), coins: 0, skins: ['poeira'], skin: 'poeira', elo: 1000, wins: 0, losses: 0, friends: [], requests: [] };
-    dirty = true;
+    upgrade(db.users[key]);
+    mark(key);
     login(ws, key, token);
   },
   login(ws, m) {
     const key = String(m.name || '').trim().toLowerCase(), u = get(key);
     if (!u || hash(String(m.pass || '').slice(0, 64), u.salt) !== u.pass) return toast(ws, 'Nome ou senha errados');
     const token = crypto.randomBytes(24).toString('hex');
-    u.token = sha(token); dirty = true;
+    u.token = sha(token); mark(key);
     login(ws, key, token);
   },
   resume(ws, m) {
@@ -285,21 +519,40 @@ const handlers = {
     const key = Object.keys(db.users).find(k => db.users[k].token === h);
     if (key) login(ws, key); else send(ws, { t: 'logout' });
   },
-  casual(ws) {
-    const room = [...rooms].find(r => r.mode === 'casual' && r.players.size < 12) || createRoom('casual');
-    if (ws.room !== room) join(ws, room);
-  },
+  casual(ws) { enterOpen(ws, 'casual', 12); },
+  br(ws) { enterOpen(ws, 'br', 12); },
+  t2(ws) { queueTeam(ws, 't2'); },
+  t3(ws) { queueTeam(ws, 't3'); },
   ranked(ws) {
+    if (ws.party) return toast(ws, 'Saia do grupo para jogar ranqueado');
     leave(ws);
     rankedQueue = rankedQueue.filter(w => w.readyState === 1 && w.key);
     const me = get(ws.key).elo;
     rankedQueue.sort((a, b) => Math.abs(get(a.key).elo - me) - Math.abs(get(b.key).elo - me));
     const other = rankedQueue.shift();
-    if (!other) { rankedQueue.push(ws); return send(ws, { t: 'queue' }); }
+    if (!other) { rankedQueue.push(ws); return send(ws, { t: 'queue', text: 'Procurando oponente…' }); }
     const room = createRoom('ranked');
     join(other, room); join(ws, room);
   },
-  leave(ws) { leave(ws); send(ws, { t: 'left' }); },
+  leave(ws) {
+    const queued = [rankedQueue, ...teamQueue.t2, ...teamQueue.t3].some(g => g.includes(ws));
+    leave(ws); send(ws, { t: 'left' });
+    if (queued) (ws.party || []).forEach(w => w !== ws && send(w, { t: 'left' }));
+  },
+  leaveParty(ws) { leaveParty(ws); },
+  openBox(ws) {
+    const u = get(ws.key);
+    if (u.boxes > 0) u.boxes--;
+    else if (u.coins >= BOX_PRICE) u.coins -= BOX_PRICE;
+    else return toast(ws, 'Moedas insuficientes');
+    let roll = crypto.randomInt(100), rarity = BOX[0];
+    for (const b of BOX) { if (roll < b[1]) { rarity = b; break; } roll -= b[1]; }
+    const skin = rarity[2][crypto.randomInt(rarity[2].length)], dup = u.skins.includes(skin);
+    if (dup) u.coins += 50; else u.skins.push(skin);
+    mark(ws.key);
+    send(ws, { t: 'box', skin, rarity: rarity[0], dup });
+    sendMe(ws.key);
+  },
   input(ws, m) {
     const p = ws.player;
     if (!p) return;
@@ -310,9 +563,7 @@ const handlers = {
   },
   skill(ws, m) {
     const p = ws.player;
-    if (!p || !p.alive || ws.room.wait > 0) return;
-    if (m.s === 'dash' && p.dash <= 0) { p.vx += p.ix * 70; p.vz += p.iz * 70; p.dash = 5; }
-    if (m.s === 'pull' && p.pull <= 0) { p.pulling = 1.5; p.pull = 12; }
+    if (p && p.alive && ws.room.wait <= 0) useSkill(ws.room, p, m.s);
   },
   emote(ws, m) {
     const p = ws.player;
@@ -322,10 +573,11 @@ const handlers = {
     const u = get(ws.key), s = String(m.id);
     if (!Object.prototype.hasOwnProperty.call(SKINS, s)) return;
     if (!u.skins.includes(s)) {
+      if (SKINS[s] == null) return toast(ws, 'Essa skin sai em caixas ou no passe');
       if (u.coins < SKINS[s]) return toast(ws, 'Moedas insuficientes');
       u.coins -= SKINS[s]; u.skins.push(s);
     }
-    u.skin = s; dirty = true; sendMe(ws.key);
+    u.skin = s; mark(ws.key); sendMe(ws.key);
   },
   addFriend(ws, m) {
     const k = String(m.name || '').trim().toLowerCase(), other = get(k), u = get(ws.key);
@@ -333,7 +585,7 @@ const handlers = {
     if (u.friends.includes(k)) return toast(ws, 'Voces ja sao amigos');
     if (u.requests.includes(k)) return handlers.answer(ws, { name: k, ok: true });
     if (!other.requests.includes(ws.key) && other.requests.length < 50) other.requests.push(ws.key);
-    dirty = true; sendMe(k); toast(ws, 'Pedido enviado');
+    mark(k); sendMe(k); toast(ws, 'Pedido enviado');
   },
   answer(ws, m) {
     const k = String(m.name || '').toLowerCase(), u = get(ws.key);
@@ -345,27 +597,38 @@ const handlers = {
       if (!u.friends.includes(k)) u.friends.push(k);
       if (!o.friends.includes(ws.key)) o.friends.push(ws.key);
     }
-    dirty = true; sendMe(ws.key); sendMe(k);
+    mark(ws.key); mark(k); sendMe(ws.key); sendMe(k);
   },
   removeFriend(ws, m) {
     const k = String(m.name || '').toLowerCase(), u = get(ws.key);
     if (!u.friends.includes(k)) return;
     u.friends = u.friends.filter(x => x !== k);
     get(k).friends = get(k).friends.filter(x => x !== ws.key);
-    dirty = true; sendMe(ws.key); sendMe(k);
+    mark(ws.key); mark(k); sendMe(ws.key); sendMe(k);
   },
   invite(ws, m) {
-    const k = String(m.name || '').toLowerCase(), o = online.get(k);
+    const k = String(m.name || '').toLowerCase(), o = online.get(k), kind = m.kind === 'party' ? 'party' : 'duel';
     if (!get(ws.key).friends.includes(k) || !o) return toast(ws, 'Amigo offline');
-    if (o.room) return toast(ws, 'Seu amigo esta em partida');
-    ws.invited = k;
-    send(o, { t: 'invite', from: get(ws.key).name });
+    if (o.room) return toast(ws, 'Seu amigo está em partida');
+    if (kind === 'party' && ws.party && ws.party[0] !== ws) return toast(ws, 'Só o líder convida');
+    if (kind === 'party' && partyOf(ws).length >= 3) return toast(ws, 'Grupo cheio (3)');
+    ws.invited = { key: k, kind };
+    send(o, { t: 'invite', from: get(ws.key).name, kind });
     toast(ws, 'Convite enviado');
   },
   accept(ws, m) {
-    const host = online.get(String(m.from || '').toLowerCase());
-    if (!host || host.invited !== ws.key || host.room) return toast(ws, 'Convite expirou');
+    const host = online.get(String(m.from || '').toLowerCase()), inv = host?.invited;
+    if (!inv || inv.key !== ws.key || host.room) return toast(ws, 'Convite expirou');
     host.invited = null;
+    if (inv.kind === 'party') {
+      if (partyOf(host).length >= 3 || host.party?.includes(ws)) return toast(ws, 'Grupo cheio');
+      leave(ws); leaveParty(ws); unqueue(host);
+      host.party ||= [host];
+      host.party.push(ws); ws.party = host.party;
+      send(ws, { t: 'left' });
+      host.party.forEach(w => sendMe(w.key));
+      return;
+    }
     const room = createRoom('duel');
     join(host, room); join(ws, room);
   }
@@ -408,6 +671,7 @@ wss.on('connection', (ws, req) => {
     const k = ws.key;
     if (!k || online.get(k) !== ws) return;
     leave(ws);
+    leaveParty(ws);
     online.delete(k);
     notifyFriends(k);
   });
@@ -430,5 +694,8 @@ server.on('error', e => {
   throw e;
 });
 wss.on('error', () => {}); // o erro ja e tratado em server.on('error')
-server.listen(PORT);
+load().then(() => {
+  setInterval(loop, TICK * 1000);
+  server.listen(PORT);
+}).catch(e => { throw e; });
 
