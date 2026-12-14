@@ -4,10 +4,13 @@ const $ = id => document.getElementById(id);
 const SKINS = {
   poeira: ['Poeira', 0, 0xc9b08a, 0x8d7453], oceano: ['Oceano', 60, 0x4fc3ff, 0x1565c0], floresta: ['Floresta', 120, 0x8bd65a, 0x2e6b30],
   lava: ['Lava', 250, 0xffb300, 0xd32f2f], neon: ['Neon', 400, 0xff3df0, 0x00f0ff], galaxia: ['Galáxia', 700, 0xb388ff, 0x1a1060],
-  ouro: ['Ouro', 1200, 0xfff1a8, 0xd4a017], xverde: ['xVerde', 2000, 0x4dff91, 0x003d1f]
+  ouro: ['Ouro', 1200, 0xfff1a8, 0xd4a017], xverde: ['xVerde', 2000, 0x4dff91, 0x003d1f],
+  menta: ['Menta', null, 0xc3fae8, 0x20c997], rosa: ['Rosa', null, 0xffc9de, 0xd6336c], carvao: ['Carvão', null, 0x868e96, 0x17191c],
+  gelo: ['Gelo', null, 0xffffff, 0x66d9e8], toxico: ['Tóxico', null, 0xd8ff3d, 0x5f3dc4], brasa: ['Brasa', null, 0xffd43b, 0x7a0c0c],
+  tempestade: ['Tempestade', null, 0xdbe4ff, 0x25306b], arcoiris: ['Arco-íris', null, 0xff6b6b, 0x4c6ef5], campeao: ['Campeão', null, 0xffffff, 0xffb000]
 };
 const EMOTES = ['👋', '😂', '😎', '😡', '🌪️', 'GG'];
-let me = null, myId = 0, playing = false, state = null, inviteFrom = '';
+let me = null, party = [], myTeam = 0, mapName = 'campo', myId = 0, playing = false, state = null, inviteFrom = '';
 
 /* ---------- conexão ---------- */
 let ws;
@@ -48,7 +51,12 @@ const on = {
     if (!$('auth').hidden) show('menu');
     renderMenu(m);
   },
-  queue: () => show('queue'),
+  queue: m => { $('queueText').textContent = m.text; show('queue'); },
+  box: m => {
+    $('boxResult').textContent = `${m.rarity}: ${SKINS[m.skin][0]}${m.dup ? ' (repetida: +50 moedas)' : ' desbloqueada!'}`;
+    $('boxResult').className = 'r' + ['Comum', 'Rara', 'Épica', 'Lendária'].indexOf(m.rarity);
+    sfx.win();
+  },
   left: () => { stopGame(); show('menu'); },
   joined: m => startGame(m),
   s: m => playing && onState(m),
@@ -58,17 +66,20 @@ const on = {
     $('resultTitle').textContent = !m.winner ? 'Empate' : m.won ? 'Você venceu! 🏆' : 'Você perdeu';
     $('resultText').textContent = m.winner ? `Vencedor: ${m.winner}` + (m.mode === 'ranked' ? ` · ${m.won ? '+' : '−'}${m.delta} pontos` : '') : '';
   },
-  invite: m => { inviteFrom = m.from; $('invite').querySelector('span').textContent = `${m.from} te chamou para um duelo`; $('invite').hidden = false; }
+  invite: m => { inviteFrom = m.from; $('invite').querySelector('span').textContent = m.kind === 'party' ? `${m.from} te chamou para o grupo` : `${m.from} te chamou para um duelo`; $('invite').hidden = false; }
 };
 
 const NEXT = [[1050, 0], [1200, 1050], [1400, 1200]];
 const league = elo => elo >= 1400 ? 'Furacão' : elo >= 1200 ? 'Ciclone' : elo >= 1050 ? 'Ventania' : 'Brisa';
-function renderMenu({ friends, requests, top }) {
+function renderMenu({ friends, requests, top, party: group, boxInfo, pass }) {
+  party = group;
   const step = NEXT.find(([to]) => me.elo < to);
   $('bar').style.width = step ? Math.max(4, (me.elo - step[1]) / (step[0] - step[1]) * 100) + '%' : '100%';
   $('next').textContent = step ? `Faltam ${step[0] - me.elo} pontos para ${league(step[0])}` : 'Liga máxima';
   $('stats').textContent = `${me.name} · 🪙 ${me.coins} · ${league(me.elo)} ${me.elo} · ${me.wins}V ${me.losses}D`;
-  $('mission').textContent = me.daily.done ? '✅ Missão diária completa' : `🎯 Missão diária: absorva 100 objetos (${me.daily.eaten}/100) e ganhe 50 moedas`;
+  $('mission').replaceChildren(...me.missions.map(x => el('div', x.n >= x.goal ? `✅ ${x.text}` : `🎯 ${x.text} (${x.n}/${x.goal}) · 🪙 ${x.coins}`)));
+  $('party').hidden = !party.length;
+  $('party').replaceChildren(el('span', `👥 Grupo: ${party.join(', ')}`), el('button', 'Sair', () => tx({ t: 'leaveParty' }), 'alt'));
   $('requests').replaceChildren(...requests.map(r => {
     const li = el('li');
     li.append(el('span', `${r.name} quer ser seu amigo`), el('button', 'Aceitar', () => tx({ t: 'answer', name: r.name, ok: true })), el('button', 'Recusar', () => tx({ t: 'answer', name: r.name }), 'alt'));
@@ -78,6 +89,7 @@ function renderMenu({ friends, requests, top }) {
     const li = el('li');
     li.append(el('span', `${f.online ? '🟢' : '⚪'} ${f.name} · ${f.elo}${f.playing ? ' · jogando' : ''}`));
     if (f.online && !f.playing) li.append(el('button', 'Duelar', () => tx({ t: 'invite', name: f.name })));
+    if (f.online && !f.playing && !party.includes(f.name)) li.append(el('button', '+ Grupo', () => tx({ t: 'invite', name: f.name, kind: 'party' }), 'alt'));
     li.append(el('button', '✕', () => confirm(`Remover ${f.name}?`) && tx({ t: 'removeFriend', name: f.name }), 'alt'));
     return li;
   }));
@@ -86,16 +98,22 @@ function renderMenu({ friends, requests, top }) {
     const btn = el('button', null, () => tx({ t: 'skin', id }), me.skin === id ? 'on' : '');
     const sw = el('i');
     sw.style.background = `linear-gradient(90deg,#${a.toString(16).padStart(6, '0')},#${b.toString(16).padStart(6, '0')})`;
-    btn.append(sw, el('div', label), el('small', me.skin === id ? 'Equipada' : me.skins.includes(id) ? 'Equipar' : `🪙 ${price}`));
+    const fx = { brasa: '🔥 ', tempestade: '⚡ ', arcoiris: '🌈 ', campeao: '👑 ' }[id] || '';
+    btn.append(sw, el('div', fx + label), el('small', me.skin === id ? 'Equipada' : me.skins.includes(id) ? 'Equipar' : price == null ? (id === 'campeao' ? '🔒 Passe' : '🔒 Caixa') : `🪙 ${price}`));
     return btn;
   }));
+  $('boxCount').textContent = me.boxes ? `Você tem ${me.boxes} caixa(s) grátis` : `Cada caixa custa 🪙 ${boxInfo.price}`;
+  $('open').textContent = me.boxes ? 'Abrir caixa grátis' : `Abrir caixa (🪙 ${boxInfo.price})`;
+  $('odds').replaceChildren(...boxInfo.odds.map(([name, pct, ids]) => el('li', `${name} ${pct}%: ${ids.map(i => SKINS[i][0]).join(', ')}`)));
+  $('passInfo').textContent = `Nível ${me.level} de ${pass.length} · ${me.level >= pass.length ? 'completo' : `${me.xp - me.level * 100}/100 XP`}`;
+  $('passList').replaceChildren(...pass.map((r, i) => el('li', `${i < me.level ? '✅' : '🔒'} Nível ${i + 1}: ${r.skin ? '👑 Skin Campeão' : r.box ? '📦 Caixa' : `🪙 ${r.coins}`}`)));
   $('top').replaceChildren(...top.map(p => el('li', `${p.name} · ${p.elo} · ${league(p.elo)}`)));
 }
 
 $('authForm').onsubmit = e => { e.preventDefault(); tx({ t: e.submitter?.value || 'login', name: $('name').value, pass: $('pass').value }); };
 $('addForm').onsubmit = e => { e.preventDefault(); tx({ t: 'addFriend', name: $('friendName').value }); $('friendName').value = ''; };
-$('casual').onclick = () => tx({ t: 'casual' });
-$('ranked').onclick = () => tx({ t: 'ranked' });
+for (const id of ['casual', 'ranked', 'br', 't2', 't3']) $(id).onclick = () => tx({ t: id });
+$('open').onclick = () => tx({ t: 'openBox' });
 $('cancel').onclick = $('exit').onclick = () => tx({ t: 'leave' });
 $('back').onclick = () => show('menu');
 $('yes').onclick = () => { $('invite').hidden = true; tx({ t: 'accept', from: inviteFrom }); };
@@ -115,6 +133,11 @@ renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.15;
 
+// mancha que continua do outro lado, para o chao nao mostrar emenda
+function blot(c, w, r) {
+  const x = Math.random() * w, y = Math.random() * w;
+  for (const dx of [-w, 0, w]) for (const dy of [-w, 0, w]) { c.beginPath(); c.arc(x + dx, y + dy, r, 0, 7); c.fill(); }
+}
 function paint(w, h, draw) {
   const c = document.createElement('canvas'); c.width = w; c.height = h;
   draw(c.getContext('2d'), w, h);
@@ -142,7 +165,7 @@ const grass = paint(512, 512, (c, w) => {
     c.fillStyle = ['#437f41', '#579450', '#4f8c46', '#3d763c', '#679c52'][i % 5];
     const s = 2 + Math.random() * (i < 80 ? 40 : 7);
     c.globalAlpha = i < 80 ? 0.2 : 0.45;
-    c.beginPath(); c.arc(Math.random() * w, Math.random() * w, s, 0, 7); c.fill();
+    blot(c, w, s);
   }
 });
 grass.wrapS = grass.wrapT = THREE.RepeatWrapping; grass.repeat.set(10, 10); grass.anisotropy = 4;
@@ -175,10 +198,38 @@ const geo = {
   power: new THREE.OctahedronGeometry(1), halo: new THREE.TorusGeometry(1.5, 0.08, 6, 32).rotateX(Math.PI / 2),
   chunk: new THREE.TetrahedronGeometry(0.14)
 };
+// cores de cada mapa: chao (base e manchas), nevoa, folhas
+const THEMES = {
+  campo: ['🌳 Campo', '#4c8a48', ['#437f41', '#579450', '#3d763c'], 0x8aa89f, 0x1f6f3a, 0x37a84c],
+  cidade: ['🏙️ Cidade', '#6c7076', ['#5d6167', '#777b81', '#54585e'], 0x9aa4ad, 0x2b7a46, 0x3c9157],
+  deserto: ['🏜️ Deserto', '#d5ab65', ['#c99c55', '#e0ba78', '#bd9050'], 0xdcc08e, 0x3f8f4f, 0xa98a4b],
+  neve: ['❄️ Neve', '#dce8ee', ['#cbdbe4', '#f4f9fb', '#bfd2dd'], 0xc4d6e0, 0x2f6b62, 0xe8f4f8],
+  vulcao: ['🌋 Vulcão', '#3a2e2c', ['#2b2120', '#4a3a35', '#c2461c'], 0x6e3d30, 0x3b2a22, 0x5a4038]
+};
+const grounds = {};
+function setTheme(name) {
+  mapName = name;
+  const [, base, spots, fog, sky] = THEMES[name];
+  grounds[name] ||= paint(512, 512, (c, w) => {
+    c.fillStyle = base; c.fillRect(0, 0, w, w);
+    for (let i = 0; i < 2200; i++) {
+      c.fillStyle = spots[name === 'vulcao' ? (i % 40 ? i % 2 : 2) : i % 3];
+      c.globalAlpha = 0.45;
+      blot(c, w, 2 + Math.random() * 7);
+    }
+  });
+  const tex = grounds[name];
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping; tex.repeat.set(10, 10); tex.anisotropy = 4;
+  ground.material.map = tex; ground.material.needsUpdate = true;
+  scene.fog.color.set(fog);
+}
 function makeItemMesh(it) {
   const g = new THREE.Group();
-  if (it.type === 0) { const b = part(geo.bush, 0x2f9e44, -0.4, 0.45, 0.2); b.scale.setScalar(0.7); g.add(part(geo.bush, 0x37a84c, 0.1, 0.55, 0), b); }
-  if (it.type === 1) g.add(part(geo.trunk, 0x6b4a2b, 0, 0.8, 0), part(geo.leaf, 0x1f6f3a, 0, 2.3, 0), part(geo.leaf2, 0x2b8a49, 0, 3.4, 0));
+  const [, , , , leaves, shrub] = THEMES[mapName];
+  if (it.type === 0) { const b = part(geo.bush, shrub, -0.4, 0.45, 0.2); b.scale.setScalar(0.7); g.add(part(geo.bush, shrub, 0.1, 0.55, 0), b); }
+  if (it.type === 1 && mapName === 'deserto') g.add(part(box(0.7, 3.4, 0.7), leaves, 0, 1.7, 0), part(box(1.8, 0.4, 0.4), leaves, 0, 1.8, 0), part(box(0.4, 1.1, 0.4), leaves, 0.75, 2.4, 0), part(box(0.4, 0.9, 0.4), leaves, -0.75, 2.3, 0));
+  else if (it.type === 1 && mapName === 'vulcao') { const b = part(box(0.2, 1.4, 0.2), leaves, 0.4, 2.2, 0); b.rotation.z = -0.8; g.add(part(geo.trunk, leaves, 0, 0.8, 0), part(box(0.3, 1.8, 0.3), leaves, 0, 2.2, 0), b); }
+  else if (it.type === 1) g.add(part(geo.trunk, 0x6b4a2b, 0, 0.8, 0), part(geo.leaf, leaves, 0, 2.3, 0), part(geo.leaf2, mapName === 'neve' ? 0xf4f9fb : leaves, 0, 3.4, 0));
   if (it.type === 2) g.add(part(geo.car, [0xe03131, 0x1c7ed6, 0xf59f00][it.id % 3], 0, 0.75, 0), part(geo.cab, 0xe9ecef, -0.2, 1.4, 0), part(geo.glass, 0x1b3a52, -0.2, 1.45, 0),
     part(geo.wheel, 0x17191c, 0.85, 0.36, 0), part(geo.wheel, 0x17191c, -0.85, 0.36, 0));
   if (it.type === 3) {
@@ -237,7 +288,12 @@ function makeTornado(skin) {
   }
   const shield = new THREE.Mesh(new THREE.IcosahedronGeometry(2.1, 2), new THREE.MeshBasicMaterial({ color: 0x74c0fc, wireframe: true, transparent: true, opacity: 0.2 }));
   shield.position.y = 1.8; g.add(shield);
-  g.userData = { layers, debris, dust, shield, label: el('div'), r: 1.5 };
+  const fx = [];
+  if (['brasa', 'tempestade', 'arcoiris', 'campeao'].includes(skin)) for (let i = 0; i < 22; i++) {
+    const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: dot, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
+    g.add(s); fx.push(s);
+  }
+  g.userData = { layers, debris, dust, shield, fx, skin, label: el('div'), r: 1.5 };
   $('labels').append(g.userData.label);
   return g;
 }
@@ -260,21 +316,55 @@ function animateTornado(t, dt, now) {
     s.scale.setScalar(0.6 + life * 1.3); s.material.opacity = 0.55 * (1 - life);
   });
   u.shield.rotation.y += dt;
+  u.fx.forEach((s, i) => {
+    const life = (now * 0.9 + i / u.fx.length) % 1, ang = i * 2.4 + now * 4, rad = 0.5 + life * 1.5;
+    s.position.set(Math.cos(ang) * rad, life * 4, Math.sin(ang) * rad); s.material.opacity = 1 - life;
+    if (u.skin === 'brasa') { s.material.color.setHSL(0.09 * (1 - life), 1, 0.5); s.scale.setScalar(1.1 - life * 0.7); }
+    if (u.skin === 'tempestade') { s.material.color.set(0x9ec5ff); s.scale.setScalar(Math.random() < 0.12 ? 1.4 : 0.25); }
+    if (u.skin === 'arcoiris') { s.material.color.setHSL((i / u.fx.length + now * 0.3) % 1, 1, 0.55); s.scale.setScalar(0.8); }
+    if (u.skin === 'campeao') { s.material.color.set(0xffd43b); s.scale.setScalar(0.3 + 0.4 * Math.abs(Math.sin(now * 6 + i))); }
+  });
 }
 
-const items = new Map(), tornados = new Map(), flying = [];
+const items = new Map(), tornados = new Map(), flying = [], effects = [];
+let giant = null;
+function addEffect(mesh, time, update) { scene.add(mesh); effects.push({ mesh, t: 0, time, update }); }
+function removeEffect(i) { const { mesh } = effects[i]; scene.remove(mesh); mesh.geometry.dispose(); mesh.material.dispose(); effects.splice(i, 1); }
+const flat = (geometry, color, opacity) => new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ color, transparent: true, opacity, side: THREE.DoubleSide, depthWrite: false }));
+function meteor(x, z, time) {
+  const ring = flat(new THREE.RingGeometry(5, 6, 40).rotateX(-Math.PI / 2), 0xff3b30, 0.9);
+  ring.position.set(x, 0.1, z);
+  addEffect(ring, time, k => ring.material.opacity = 0.3 + Math.abs(Math.sin(k * time * 8)) * 0.7);
+  const rock = flat(new THREE.IcosahedronGeometry(2), 0xff7a1a, 1);
+  addEffect(rock, time, k => { rock.position.set(x + (1 - k) * 20, (1 - k) * 60, z); rock.rotation.x = k * 20; });
+}
+function zap(x, z) {
+  const bolt = flat(new THREE.CylinderGeometry(0.2, 0.6, 40, 5), 0xfff3a0, 1);
+  bolt.position.set(x, 20, z);
+  addEffect(bolt, 0.4, k => bolt.material.opacity = 1 - k);
+}
+function setGiant(at) {
+  if (at && !giant) {
+    giant = makeTornado('carvao'); giant.userData.label.remove(); giant.userData.shield.visible = false;
+    giant.scale.setScalar(7); giant.position.set(at.x, 0, at.z); scene.add(giant);
+  }
+  if (giant && !at) { scene.remove(giant); giant = null; }
+  if (giant) giant.userData.target = at;
+}
 function addItem(it) { const m = makeItemMesh(it); items.set(it.id, m); scene.add(m); }
 function clearWorld() {
   for (const m of items.values()) scene.remove(m);
   for (const f of flying) scene.remove(f.m);
   for (const id of [...tornados.keys()]) removeTornado(id);
   items.clear(); flying.length = 0;
+  while (effects.length) removeEffect(0);
+  setGiant(null);
 }
 function removeTornado(id) {
   const t = tornados.get(id), u = t.userData;
   scene.remove(t); u.label.remove();
   for (const m of u.layers) { m.geometry.dispose(); m.material.map.dispose(); m.material.dispose(); }
-  for (const s of u.dust) s.material.dispose();
+  for (const s of [...u.dust, ...u.fx]) s.material.dispose();
   u.shield.geometry.dispose(); u.shield.material.dispose();
   tornados.delete(id);
 }
@@ -333,22 +423,30 @@ function drawRadar() {
     radar.fillStyle = m.userData.type === 3 ? '#8a9a90' : '#ffd43b';
     radar.fillRect(at(m.position.x) - 1, at(m.position.z) - 1, 3, 3);
   }
+  if (state.giant) { radar.fillStyle = 'rgba(218,119,242,.85)'; radar.beginPath(); radar.arc(at(state.giant.x), at(state.giant.z), 9 * k, 0, 7); radar.fill(); }
   for (const p of state.players) {
     if (!p.a) continue;
-    radar.fillStyle = p.id === myId ? '#fff' : '#ff5a5a';
+    radar.fillStyle = p.id === myId ? '#fff' : (p.team === myTeam ? '#4dabf7' : '#ff5a5a');
     radar.beginPath(); radar.arc(at(p.x), at(p.z), Math.max(3, p.r * k), 0, 7); radar.fill();
   }
 }
 
 function startGame(m) {
   clearWorld();
-  myId = m.id; playing = true; state = null;
+  myId = m.id; myTeam = m.team; playing = true; state = null;
+  setTheme(m.map);
+  alertText(THEMES[m.map][0]);
   m.items.forEach(addItem);
   zone.scale.set(m.size, 1, m.size); zone.userData.size = m.size;
   $('feed').replaceChildren(); $('big').textContent = ''; $('invite').hidden = true; $('help').hidden = true;
   document.body.classList.add('ingame');
   initAudio();
   show('hud');
+}
+let alertTimer;
+function alertText(msg) {
+  $('alert').textContent = msg; $('alert').hidden = false;
+  clearTimeout(alertTimer); alertTimer = setTimeout(() => $('alert').hidden = true, 2800);
 }
 function stopGame() {
   playing = false; clearWorld(); keys.clear(); stick.x = stick.z = 0; $('big').textContent = '';
@@ -368,6 +466,9 @@ function onState(m) {
         if (ev.by === myId) mesh.userData.type >= 4 ? sfx.power() : sfx.eat();
       }
     }
+    if (ev.e === 'alert') { alertText(ev.msg); sfx.kill(); }
+    if (ev.e === 'mark') meteor(ev.x, ev.z, ev.t);
+    if (ev.e === 'zap') { zap(ev.x, ev.z); sfx.power(); }
     if (ev.e === 'kill') {
       const line = el('div', `🌪️ ${ev.a} engoliu ${ev.b}`);
       $('feed').append(line); setTimeout(() => line.remove(), 4000);
@@ -381,40 +482,46 @@ function onState(m) {
     if (!t) { t = makeTornado(p.skin); t.position.set(p.x, 0, p.z); t.scale.setScalar(p.r); scene.add(t); tornados.set(p.id, t); }
     Object.assign(t.userData, { x: p.x, z: p.z, r: p.r, pulling: p.pu });
     t.visible = p.a;
-    t.userData.shield.visible = p.sh;
-    t.userData.label.textContent = (p.em ? p.em + '\n' : '') + (p.id === myId ? '▼ você' : p.n);
+    t.userData.shield.visible = !!p.sh;
+    const teamMode = p.team === 0 || p.team === 1;
+    t.userData.air = p.air;
+    t.userData.label.textContent = (p.em ? p.em + '\n' : '') + (p.st ? '💫 ' : '') + (p.id === myId ? '▼ você' : (teamMode ? (p.team === myTeam ? '🔵 ' : '🔴 ') : '') + p.n);
     t.userData.label.className = p.id === myId ? 'mine' : '';
   }
   for (const id of [...tornados.keys()]) if (!seen.has(id)) removeTornado(id);
+  setGiant(m.giant);
   const mine = m.players.find(p => p.id === myId);
   if (!mine) return;
+  const cd = m.cd, beforeCd = onState.cd;
+  onState.cd = cd;
   if (m.wait && m.wait !== beforeWait) sfx.count();
   if (!m.wait && beforeWait) sfx.go();
-  if (before && mine.dash > before.dash) sfx.dash();
-  if (before && mine.pull > before.pull) sfx.pull();
+  if (before && cd.dash > beforeCd.dash) sfx.dash();
+  if (before && (cd.pull > beforeCd.pull || cd.jump > beforeCd.jump || cd.clone > beforeCd.clone)) sfx.pull();
   if (wind) wind.gain.value = mine.a ? Math.min(0.9, 0.25 + mine.r * 0.05) : 0.05;
   $('info').textContent = `🌪️ ${mine.r.toFixed(1)}   ·   ${m.time == null ? `💀 ${mine.k}` : `⏱ ${Math.floor(m.time / 60)}:${String(m.time % 60).padStart(2, '0')}`}`;
-  $('big').textContent = m.wait ? m.wait : !mine.a ? 'Você foi engolido!' : '';
-  $('board').replaceChildren(el('b', 'PLACAR'), ...[...m.players].sort((a, b) => b.r - a.r).slice(0, 5).map((p, i) => el('div', `${i + 1}. ${p.n}  ${p.r.toFixed(1)}`, null, p.id === myId ? 'mine' : '')));
-  for (const [s, name] of [['dash', 'Arrancada'], ['pull', 'Vórtice']]) {
-    $(s).disabled = mine[s] > 0;
-    $(s).firstChild.textContent = mine[s] > 0 ? `${mine[s]}s` : name;
+  $('big').textContent = m.lobby ? 'Esperando jogadores…' : m.wait ? m.wait : !mine.a ? 'Você foi engolido!' : '';
+  $('board').replaceChildren(el('b', 'PLACAR'), ...m.players.filter(p => !p.clone).sort((a, b) => b.r - a.r).slice(0, 5).map((p, i) => el('div', `${i + 1}. ${p.n}  ${p.r.toFixed(1)}`, null, p.id === myId ? 'mine' : '')));
+  for (const [s, name] of SKILLS) {
+    $(s).disabled = cd[s] > 0;
+    $(s).firstChild.textContent = cd[s] > 0 ? `${cd[s]}s` : name;
   }
   drawRadar();
 }
 
 /* ---------- controles ---------- */
+const SKILLS = [['dash', 'Arrancada', 'Space'], ['pull', 'Vórtice', 'KeyE'], ['zap', 'Raio', 'KeyQ'], ['clone', 'Clone', 'KeyR'], ['jump', 'Pulo', 'KeyF']];
 const keys = new Set(), stick = { x: 0, z: 0, id: null };
 addEventListener('keydown', e => {
   if (!playing) return;
   keys.add(e.code);
-  if (e.code === 'Space') { e.preventDefault(); tx({ t: 'skill', s: 'dash' }); }
-  if (e.code === 'KeyE') tx({ t: 'skill', s: 'pull' });
+  if (e.code === 'Space') e.preventDefault();
+  const skill = SKILLS.find(k => k[2] === e.code);
+  if (skill && !e.repeat) tx({ t: 'skill', s: skill[0] });
 });
 addEventListener('keyup', e => keys.delete(e.code));
 addEventListener('blur', () => keys.clear());
-$('dash').onpointerdown = () => tx({ t: 'skill', s: 'dash' });
-$('pull').onpointerdown = () => tx({ t: 'skill', s: 'pull' });
+for (const [s] of SKILLS) $(s).onpointerdown = () => tx({ t: 'skill', s });
 const knob = $('stick').firstElementChild;
 function moveStick(e) {
   if (e.pointerId !== stick.id) return;
@@ -443,7 +550,8 @@ renderer.setAnimationLoop(() => {
     t.position.x += (u.x - t.position.x) * ease; t.position.z += (u.z - t.position.z) * ease;
     const s = t.scale.x + (u.r - t.scale.x) * ease; t.scale.setScalar(s);
     animateTornado(t, dt, now);
-    v.set(t.position.x, s * 4.1, t.position.z).project(camera);
+    t.position.y = u.air > 0 ? Math.sin(Math.min(1, u.air / 1.2) * Math.PI) * 9 : 0;
+    v.set(t.position.x, s * 4.1 + t.position.y, t.position.z).project(camera);
     u.label.style.left = (v.x + 1) / 2 * innerWidth + 'px';
     u.label.style.top = (1 - v.y) / 2 * innerHeight + 'px';
     u.label.hidden = !t.visible || v.z > 1;
@@ -456,6 +564,14 @@ renderer.setAnimationLoop(() => {
     const swirl = now * 14 + i, rad = (1 - f.t) * t.scale.x;
     f.m.position.lerp(v.set(t.position.x + Math.cos(swirl) * rad, t.scale.x * 2.6 * f.t, t.position.z + Math.sin(swirl) * rad), f.t);
     f.m.rotation.y += dt * 12; f.m.rotation.x += dt * 8; f.m.scale.setScalar(1 - f.t);
+  }
+  for (let i = effects.length - 1; i >= 0; i--) {
+    const f = effects[i]; f.t += dt;
+    if (f.t >= f.time) removeEffect(i); else f.update(f.t / f.time);
+  }
+  if (giant) {
+    animateTornado(giant, dt, now);
+    giant.position.x += (giant.userData.target.x - giant.position.x) * ease; giant.position.z += (giant.userData.target.z - giant.position.z) * ease;
   }
   if (state) zone.scale.x = zone.scale.z = state.zone;
   zone.visible = playing;
