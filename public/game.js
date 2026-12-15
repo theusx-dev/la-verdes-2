@@ -531,7 +531,7 @@ function onState(m) {
     t.userData.shield.visible = !!p.sh;
     const teamMode = (gameMode === 't2' || gameMode === 't3') && !m.boss;
     t.userData.air = p.air;
-    t.userData.label.textContent = (p.em ? p.em + '\n' : '') + (p.st ? '💫 ' : '') + (p.id === myId ? '▼ você' : (p.team === -1 ? '🦠 ' : teamMode ? (p.team === myTeam ? '🔵 ' : '🔴 ') : '') + p.n);
+    t.userData.label.textContent = (p.em ? p.em + '\n' : '') + (p.dr ? `🔻 ${p.r.toFixed(1)}\n` : '') + (p.st ? '💫 ' : '') + (p.id === myId ? '▼ você' : (p.team === -1 ? '🦠 ' : teamMode ? (p.team === myTeam ? '🔵 ' : '🔴 ') : '') + p.n);
     t.userData.label.className = p.id === myId ? 'mine' : '';
   }
   for (const id of [...tornados.keys()]) if (!seen.has(id)) removeTornado(id);
@@ -562,6 +562,7 @@ function onState(m) {
   if (!m.wait && beforeWait) sfx.go();
   if (before && cd.dash > beforeCd.dash) sfx.dash();
   if (before && (cd.pull > beforeCd.pull || cd.jump > beforeCd.jump || cd.clone > beforeCd.clone)) sfx.pull();
+  if (mine.dr && performance.now() - (onState.drainAt || 0) > 250) { onState.drainAt = performance.now(); beep(300, 110, 0.2, 'sawtooth', 0.12); }
   if (wind) wind.gain.value = mine.a ? Math.min(0.9, 0.25 + mine.r * 0.05) : 0.05;
   $('info').textContent = `🌪️ ${mine.r.toFixed(1)}   ·   ${m.time == null ? `💀 ${mine.k}` : `⏱ ${Math.floor(m.time / 60)}:${String(m.time % 60).padStart(2, '0')}`}`;
   $('big').textContent = m.code ? '' : m.lobby ? 'Esperando jogadores…' : m.wait ? m.wait : !mine.a ? 'Você caiu!' : '';
@@ -723,6 +724,8 @@ renderer.setAnimationLoop(() => {
   camera.lookAt(look);
   renderer.render(scene, camera);
 });
+
+connect();
 
 connect();
 
