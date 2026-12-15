@@ -18,4 +18,5 @@ o que zera contas, amigos, skins e ranking. Para guardar de verdade, use um disc
 ## Como jogar
 - WASD / setas (no celular, o controle na tela). Espaço: arrancada. E: vórtice.
 - Absorva arbustos, árvores, carros e casas para crescer. Engula tornados pelo menos 15% menores.
+- O tamanho máximo é 18. No modo **Sem Limite** não há teto.
 - Itens: amarelo = turbo, azul = escudo, roxo = ímã.
