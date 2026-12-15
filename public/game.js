@@ -119,7 +119,7 @@ function renderMenu({ friends, requests, top, party: group, boxInfo, pass, clan,
 
 $('authForm').onsubmit = e => { e.preventDefault(); tx({ t: e.submitter?.value || 'login', name: $('name').value, pass: $('pass').value }); };
 $('addForm').onsubmit = e => { e.preventDefault(); tx({ t: 'addFriend', name: $('friendName').value }); $('friendName').value = ''; };
-for (const id of ['casual', 'ranked', 'br', 't2', 't3', 'inf', 'boss']) $(id).onclick = () => tx({ t: id });
+for (const id of ['casual', 'livre', 'ranked', 'br', 't2', 't3', 'inf', 'boss']) $(id).onclick = () => tx({ t: id });
 $('open').onclick = () => tx({ t: 'openBox' });
 $('cancel').onclick = $('exit').onclick = () => tx({ t: 'leave' });
 $('back').onclick = () => { clearPodium(); show('menu'); };
@@ -588,7 +588,7 @@ function onState(m) {
   if (before && (cd.pull > beforeCd.pull || cd.jump > beforeCd.jump || cd.clone > beforeCd.clone)) sfx.pull();
   if (mine.dr && performance.now() - (onState.drainAt || 0) > 250) { onState.drainAt = performance.now(); beep(300, 110, 0.2, 'sawtooth', 0.12); }
   if (wind) wind.gain.value = mine.a ? Math.min(0.9, 0.25 + mine.r * 0.05) : 0.05;
-  $('info').textContent = `🌪️ ${mine.r.toFixed(1)}   ·   ${m.time == null ? `💀 ${mine.k}` : `⏱ ${Math.floor(m.time / 60)}:${String(m.time % 60).padStart(2, '0')}`}`;
+  $('info').textContent = `🌪️ ${mine.r.toFixed(1)}${gameMode !== 'livre' && mine.r >= 18 ? ' MÁX' : ''}   ·   ${m.time == null ? `💀 ${mine.k}` : `⏱ ${Math.floor(m.time / 60)}:${String(m.time % 60).padStart(2, '0')}`}`;
   $('big').textContent = m.code ? '' : m.lobby ? 'Esperando jogadores…' : m.wait ? m.wait : !mine.a ? 'Você caiu!' : '';
   $('board').replaceChildren(el('b', 'PLACAR'), ...m.players.filter(p => !p.clone).sort((a, b) => b.r - a.r).slice(0, 5).map((p, i) => el('div', `${i + 1}. ${p.n}  ${p.r.toFixed(1)}`, null, p.id === myId ? 'mine' : '')));
   for (const [s, name] of SKILLS) {
@@ -757,5 +757,6 @@ renderer.setAnimationLoop(() => {
 });
 
 connect();
+
 
 
