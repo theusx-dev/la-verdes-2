@@ -178,7 +178,7 @@ function createRoom(mode) {
   return room;
 }
 
-const TIMERS = ['dashing', 'shield', 'turbo', 'magnet', 'pulling', 'stun', 'air', 'cd_dash', 'cd_pull', 'cd_zap', 'cd_clone', 'cd_jump'];
+const TIMERS = ['drained', 'dashing', 'shield', 'turbo', 'magnet', 'pulling', 'stun', 'air', 'cd_dash', 'cd_pull', 'cd_zap', 'cd_clone', 'cd_jump'];
 function spawn(p, room) {
   Object.assign(p, spawnPoint(room.zone * 0.8), { r: 1.5, vx: 0, vz: 0, alive: true, dead: 0 });
   for (const k of TIMERS) p[k] = 0;
@@ -304,7 +304,7 @@ function finish(room, winners, leaver) {
 
 function shrink(p, factor) {
   if (p.shield > 0 || p.air > 0) return;
-  p.r = Math.max(1, p.r * factor);
+  p.r = Math.max(Math.min(p.r, 1), p.r * factor);
 }
 
 function worldEvents(room, list, dt, events) {
@@ -412,7 +412,7 @@ function step(room, dt) {
     const d = Math.hypot(p.x, p.z);
     if (d > room.zone) {
       if (room.mode === 'casual' || room.mode === 'boss') { p.x *= room.zone / d; p.z *= room.zone / d; }
-      else p.r = Math.max(1, p.r - dt * 0.8); // fora da zona voce encolhe
+      else p.r = Math.max(Math.min(p.r, 1), p.r - dt * 0.8); // fora da zona voce encolhe
     }
     if (p.air > 0) continue; // pulando
     const reach = p.r * (p.magnet > 0 ? 3 : 1.2) + (p.pulling > 0 ? 9 : 0);
@@ -453,11 +453,18 @@ function step(room, dt) {
       continue;
     }
     if (a.r > b.r * 1.15 && b.shield <= 0) {
-      b.alive = false; b.dead = 3;
-      a.r = Math.min(18, Math.sqrt(a.r * a.r + b.r * b.r * 0.6));
-      a.coins += 10; a.kills++;
-      progress(a.key, 'kill');
-      events.push({ e: 'kill', a: get(a.key).name, b: get(b.key).name });
+      // o maior vai sugando o menor ate ele sumir; da para escapar se sair a tempo
+      const before = b.r, nx = (a.x - b.x) / (d || 1), nz = (a.z - b.z) / (d || 1);
+      b.r = Math.max(0, b.r - (1.2 + a.r * 0.15) * dt);
+      a.r = Math.min(18, Math.sqrt(a.r * a.r + (before * before - b.r * b.r) * 0.6));
+      b.vx += nx * 60 * dt; b.vz += nz * 60 * dt;
+      b.drained = 0.2;
+      if (b.r <= 0.15) {
+        b.alive = false; b.dead = 3; b.r = 0;
+        a.coins += 10; a.kills++;
+        progress(a.key, 'kill');
+        events.push({ e: 'kill', a: get(a.key).name, b: get(b.key).name });
+      }
     } else { // ricochete
       const nx = (a.x - b.x) / (d || 1), nz = (a.z - b.z) / (d || 1);
       a.vx += nx * 45; a.vz += nz * 45; b.vx -= nx * 45; b.vz -= nz * 45;
@@ -501,7 +508,7 @@ function loop() {
         const now = Date.now();
     const view = p => ({
       id: p.id, vx: +p.vx.toFixed(1), vz: +p.vz.toFixed(1), n: get(p.key).name, skin: get(p.key).skin, team: p.team, x: +p.x.toFixed(2), z: +p.z.toFixed(2), r: +p.r.toFixed(2),
-      a: p.alive, sh: p.shield > 0, pu: p.pulling > 0, st: p.stun > 0, turbo: p.turbo > 0, air: +p.air.toFixed(2), k: p.kills, em: p.emoteUntil > now ? p.emote : null
+      a: p.alive, sh: p.shield > 0, pu: p.pulling > 0, st: p.stun > 0, dr: p.drained > 0, turbo: p.turbo > 0, air: +p.air.toFixed(2), k: p.kills, em: p.emoteUntil > now ? p.emote : null
     });
     const players = [...room.players.values()].map(view);
     for (const c of room.clones) players.push({ id: c.id, n: c.n, skin: c.skin, team: c.team, x: +c.x.toFixed(2), z: +c.z.toFixed(2), r: c.r, a: true, clone: true, air: 0, k: 0 });
