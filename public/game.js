@@ -123,6 +123,7 @@ for (const id of ['casual', 'ranked', 'br', 't2', 't3', 'inf', 'boss']) $(id).on
 $('open').onclick = () => tx({ t: 'openBox' });
 $('cancel').onclick = $('exit').onclick = () => tx({ t: 'leave' });
 $('back').onclick = () => { clearPodium(); show('menu'); };
+$('playBots').onclick = () => tx({ t: 'bots', mode: $('botMode').value, level: $('botLevel').value });
 $('createRoom').onclick = () => tx({ t: 'createRoom', mode: $('roomMode').value });
 $('codeForm').onsubmit = e => { e.preventDefault(); tx({ t: 'joinRoom', code: $('code').value }); };
 $('clanForm').onsubmit = e => { e.preventDefault(); tx({ t: 'joinClan', name: $('clanName').value }); };
@@ -340,6 +341,23 @@ function animateTornado(t, dt, now) {
 }
 
 const items = new Map(), tornados = new Map(), flying = [], effects = [];
+// onda do tsunami: parede de agua com espuma
+const wave = new THREE.Group();
+{
+  const water = new THREE.Mesh(new THREE.CylinderGeometry(6, 6, 1, 24, 1, false), new THREE.MeshLambertMaterial({ color: 0x1c7ed6, transparent: true, opacity: 0.8 }));
+  water.rotation.x = Math.PI / 2; water.scale.set(0.8, 1, 1.5);
+  const foam = new THREE.Mesh(new THREE.CylinderGeometry(1.4, 1.4, 1, 10), new THREE.MeshLambertMaterial({ color: 0xe7f5ff }));
+  foam.rotation.x = Math.PI / 2; foam.position.set(2, 8.5, 0);
+  wave.add(water, foam); wave.visible = false; scene.add(wave);
+}
+function setWave(w) {
+  if (!w) { wave.visible = false; wave.userData.target = null; return; }
+  if (!wave.visible) wave.userData.pos = w.pos;
+  wave.visible = true; wave.userData.target = w;
+  wave.rotation.y = -w.a;
+  const width = zone.userData.size * 2.2;
+  wave.children[0].scale.y = width; wave.children[1].scale.y = width;
+}
 let giant = null;
 function addEffect(mesh, time, update) { scene.add(mesh); effects.push({ mesh, t: 0, time, update }); }
 function removeEffect(i) { const { mesh } = effects[i]; scene.remove(mesh); mesh.geometry.dispose(); mesh.material.dispose(); effects.splice(i, 1); }
@@ -372,7 +390,7 @@ function clearWorld() {
   for (const id of [...tornados.keys()]) removeTornado(id);
   items.clear(); flying.length = 0;
   while (effects.length) removeEffect(0);
-  setGiant(null);
+  setGiant(null); setWave(null);
 }
 function removeTornado(id) {
   const t = tornados.get(id), u = t.userData;
@@ -436,6 +454,11 @@ function drawRadar() {
     if (m.userData.type < 3) continue;
     radar.fillStyle = m.userData.type === 3 ? '#8a9a90' : '#ffd43b';
     radar.fillRect(at(m.position.x) - 1, at(m.position.z) - 1, 3, 3);
+  }
+  if (state.wave) {
+    const { a, pos } = state.wave, x = Math.cos(a) * pos, z = Math.sin(a) * pos, tx = -Math.sin(a) * 200, tz = Math.cos(a) * 200;
+    radar.save(); radar.beginPath(); radar.arc(75, 75, 74, 0, 7); radar.clip();
+    radar.strokeStyle = '#4dabf7'; radar.lineWidth = 4; radar.beginPath(); radar.moveTo(at(x - tx), at(z - tz)); radar.lineTo(at(x + tx), at(z + tz)); radar.stroke(); radar.restore();
   }
   if (state.giant) { radar.fillStyle = 'rgba(218,119,242,.85)'; radar.beginPath(); radar.arc(at(state.giant.x), at(state.giant.z), 9 * k, 0, 7); radar.fill(); }
   for (const p of state.players) {
@@ -536,6 +559,7 @@ function onState(m) {
   }
   for (const id of [...tornados.keys()]) if (!seen.has(id)) removeTornado(id);
   setGiant(m.giant);
+  setWave(m.wave);
   $('bossBar').hidden = !m.boss;
   if (m.boss) $('bossBar').firstElementChild.style.width = m.boss.hp / m.boss.max * 100 + '%';
   $('roomBox').hidden = !m.code;
@@ -693,6 +717,11 @@ renderer.setAnimationLoop(() => {
     const f = effects[i]; f.t += dt;
     if (f.t >= f.time) removeEffect(i); else f.update(f.t / f.time);
   }
+  if (wave.visible) {
+    const w = wave.userData.target;
+    wave.userData.pos += (w.pos - wave.userData.pos) * ease;
+    wave.position.set(Math.cos(w.a) * wave.userData.pos, Math.sin(now * 5) * 0.5, Math.sin(w.a) * wave.userData.pos);
+  }
   if (giant) {
     animateTornado(giant, dt, now);
     giant.position.x += (giant.userData.target.x - giant.position.x) * ease; giant.position.z += (giant.userData.target.z - giant.position.z) * ease;
@@ -704,6 +733,8 @@ renderer.setAnimationLoop(() => {
     camera.position.set(0, 17, 34); look.set(0, 1, 0);
   } else if (mine) {
     const d = 15 + mine.scale.x * 3.6;
+    camera.far = Math.max(600, d * 6); camera.updateProjectionMatrix();
+    scene.fog.near = 90 + d; scene.fog.far = 250 + d * 2.5;
     camera.position.lerp(v.set(mine.position.x, d, mine.position.z + d * 1.05), Math.min(1, dt * 8));
     look.lerp(v.set(mine.position.x, mine.scale.x * 1.2, mine.position.z), Math.min(1, dt * 10));
   } else {
