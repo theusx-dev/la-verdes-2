@@ -10,7 +10,7 @@ const SKINS = {
   tempestade: ['Tempestade', null, 0xdbe4ff, 0x25306b], arcoiris: ['Arco-íris', null, 0xff6b6b, 0x4c6ef5], campeao: ['Campeão', null, 0xffffff, 0xffb000]
 };
 const EMOTES = ['👋', '😂', '😎', '😡', '🌪️', 'GG'];
-let me = null, party = [], myTeam = 0, mapName = 'campo', myId = 0, playing = false, state = null, inviteFrom = '';
+let gameMode = '', watching = 0, lag = 0.05, me = null, party = [], myTeam = 0, mapName = 'campo', myId = 0, playing = false, state = null, inviteFrom = '';
 
 /* ---------- conexão ---------- */
 let ws;
@@ -62,16 +62,22 @@ const on = {
   s: m => playing && onState(m),
   over: m => {
     stopGame(); show('result');
+    showPodium(m.podium || []);
     m.won ? sfx.win() : sfx.lose();
     $('resultTitle').textContent = !m.winner ? 'Empate' : m.won ? 'Você venceu! 🏆' : 'Você perdeu';
     $('resultText').textContent = m.winner ? `Vencedor: ${m.winner}` + (m.mode === 'ranked' ? ` · ${m.won ? '+' : '−'}${m.delta} pontos` : '') : '';
   },
+  pong: m => { lag = Math.min(0.3, (performance.now() - m.c) / 2000); },
   invite: m => { inviteFrom = m.from; $('invite').querySelector('span').textContent = m.kind === 'party' ? `${m.from} te chamou para o grupo` : `${m.from} te chamou para um duelo`; $('invite').hidden = false; }
 };
 
 const NEXT = [[1050, 0], [1200, 1050], [1400, 1200]];
 const league = elo => elo >= 1400 ? 'Furacão' : elo >= 1200 ? 'Ciclone' : elo >= 1050 ? 'Ventania' : 'Brisa';
-function renderMenu({ friends, requests, top, party: group, boxInfo, pass }) {
+function renderMenu({ friends, requests, top, party: group, boxInfo, pass, clan, clans, myClan, members }) {
+  $('clanForm').hidden = !!clan; $('clanMine').hidden = !clan;
+  $('clanTitle').textContent = clan ? `[${clan}] · ${myClan.pts} pontos na semana · ${myClan.members}/20` : '';
+  $('members').replaceChildren(...members.map(x => el('li', `${x.name} · ${x.pts} pts`)));
+  $('clanRank').replaceChildren(...clans.map(c => el('li', `[${c.name}] ${c.pts} pts · ${c.members} membro(s)`)));
   party = group;
   const step = NEXT.find(([to]) => me.elo < to);
   $('bar').style.width = step ? Math.max(4, (me.elo - step[1]) / (step[0] - step[1]) * 100) + '%' : '100%';
@@ -90,6 +96,7 @@ function renderMenu({ friends, requests, top, party: group, boxInfo, pass }) {
     li.append(el('span', `${f.online ? '🟢' : '⚪'} ${f.name} · ${f.elo}${f.playing ? ' · jogando' : ''}`));
     if (f.online && !f.playing) li.append(el('button', 'Duelar', () => tx({ t: 'invite', name: f.name })));
     if (f.online && !f.playing && !party.includes(f.name)) li.append(el('button', '+ Grupo', () => tx({ t: 'invite', name: f.name, kind: 'party' }), 'alt'));
+    if (f.playing) li.append(el('button', '👁 Assistir', () => tx({ t: 'watch', name: f.name })));
     li.append(el('button', '✕', () => confirm(`Remover ${f.name}?`) && tx({ t: 'removeFriend', name: f.name }), 'alt'));
     return li;
   }));
@@ -112,10 +119,16 @@ function renderMenu({ friends, requests, top, party: group, boxInfo, pass }) {
 
 $('authForm').onsubmit = e => { e.preventDefault(); tx({ t: e.submitter?.value || 'login', name: $('name').value, pass: $('pass').value }); };
 $('addForm').onsubmit = e => { e.preventDefault(); tx({ t: 'addFriend', name: $('friendName').value }); $('friendName').value = ''; };
-for (const id of ['casual', 'ranked', 'br', 't2', 't3']) $(id).onclick = () => tx({ t: id });
+for (const id of ['casual', 'ranked', 'br', 't2', 't3', 'inf', 'boss']) $(id).onclick = () => tx({ t: id });
 $('open').onclick = () => tx({ t: 'openBox' });
 $('cancel').onclick = $('exit').onclick = () => tx({ t: 'leave' });
-$('back').onclick = () => show('menu');
+$('back').onclick = () => { clearPodium(); show('menu'); };
+$('createRoom').onclick = () => tx({ t: 'createRoom', mode: $('roomMode').value });
+$('codeForm').onsubmit = e => { e.preventDefault(); tx({ t: 'joinRoom', code: $('code').value }); };
+$('clanForm').onsubmit = e => { e.preventDefault(); tx({ t: 'joinClan', name: $('clanName').value }); };
+$('clanLeave').onclick = () => confirm('Sair do clã?') && tx({ t: 'leaveClan' });
+$('startRoom').onclick = () => tx({ t: 'startRoom' });
+$('nextWatch').onclick = () => watching++;
 $('yes').onclick = () => { $('invite').hidden = true; tx({ t: 'accept', from: inviteFrom }); };
 $('no').onclick = () => { $('invite').hidden = true; };
 document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
@@ -353,6 +366,7 @@ function setGiant(at) {
 }
 function addItem(it) { const m = makeItemMesh(it); items.set(it.id, m); scene.add(m); }
 function clearWorld() {
+  clearPodium();
   for (const m of items.values()) scene.remove(m);
   for (const f of flying) scene.remove(f.m);
   for (const id of [...tornados.keys()]) removeTornado(id);
@@ -425,15 +439,21 @@ function drawRadar() {
   }
   if (state.giant) { radar.fillStyle = 'rgba(218,119,242,.85)'; radar.beginPath(); radar.arc(at(state.giant.x), at(state.giant.z), 9 * k, 0, 7); radar.fill(); }
   for (const p of state.players) {
-    if (!p.a) continue;
+    if (!p.a) {
+      if (state.boss) { radar.fillStyle = '#4dff91'; radar.fillRect(at(p.x) - 4, at(p.z) - 1, 9, 3); radar.fillRect(at(p.x) - 1, at(p.z) - 4, 3, 9); } // colega caido
+      continue;
+    }
     radar.fillStyle = p.id === myId ? '#fff' : (p.team === myTeam ? '#4dabf7' : '#ff5a5a');
     radar.beginPath(); radar.arc(at(p.x), at(p.z), Math.max(3, p.r * k), 0, 7); radar.fill();
   }
 }
 
 function startGame(m) {
+  clearPodium();
   clearWorld();
-  myId = m.id; myTeam = m.team; playing = true; state = null;
+  document.body.classList.toggle('watching', !m.id);
+  watching = 0;
+  myId = m.id; myTeam = m.team; gameMode = m.mode; playing = true; state = null;
   setTheme(m.map);
   alertText(THEMES[m.map][0]);
   m.items.forEach(addItem);
@@ -449,9 +469,35 @@ function alertText(msg) {
   clearTimeout(alertTimer); alertTimer = setTimeout(() => $('alert').hidden = true, 2800);
 }
 function stopGame() {
-  playing = false; clearWorld(); keys.clear(); stick.x = stick.z = 0; $('big').textContent = '';
-  document.body.classList.remove('ingame');
+  playing = false; mouse = null; sent = ''; clearWorld(); keys.clear(); stick.x = stick.z = 0; $('big').textContent = '';
+  document.body.classList.remove('ingame', 'watching', 'dead');
+  $('roomBox').hidden = $('bossBar').hidden = $('nextWatch').hidden = true;
   if (wind) wind.gain.value = 0;
+}
+
+function spectated() {
+  const alive = state.players.filter(p => p.a && !p.clone && p.id !== myId);
+  return alive[watching % (alive.length || 1)];
+}
+
+/* ---------- podio ---------- */
+const podium = [];
+function clearPodium() {
+  for (const { t, base, id } of podium) { scene.remove(base); base.geometry.dispose(); base.material.dispose(); removeTornado(id); }
+  podium.length = 0;
+}
+function showPodium(list) {
+  clearPodium();
+  list.forEach((p, i) => {
+    const x = [0, -9, 9][i], h = [4, 2.5, 1.5][i], id = 'podio' + i;
+    const base = new THREE.Mesh(new THREE.CylinderGeometry(3, 3.4, h, 24), new THREE.MeshLambertMaterial({ color: [0xffd43b, 0xced4da, 0xc57b3f][i] }));
+    base.position.set(x, h / 2, 0); scene.add(base);
+    const t = makeTornado(p.skin);
+    t.scale.setScalar(1.7); t.position.set(x, h, 0); t.userData.shield.visible = false;
+    t.userData.label.textContent = `${['🥇', '🥈', '🥉'][i]} ${p.n}`;
+    scene.add(t); tornados.set(id, t);
+    podium.push({ t, base, id, x, h });
+  });
 }
 
 function onState(m) {
@@ -480,18 +526,36 @@ function onState(m) {
     seen.add(p.id);
     let t = tornados.get(p.id);
     if (!t) { t = makeTornado(p.skin); t.position.set(p.x, 0, p.z); t.scale.setScalar(p.r); scene.add(t); tornados.set(p.id, t); }
-    Object.assign(t.userData, { x: p.x, z: p.z, r: p.r, pulling: p.pu });
+    Object.assign(t.userData, { x: p.x, z: p.z, vx: p.vx || 0, vz: p.vz || 0, r: p.r, pulling: p.pu, stun: p.st, alive: p.a });
     t.visible = p.a;
     t.userData.shield.visible = !!p.sh;
-    const teamMode = p.team === 0 || p.team === 1;
+    const teamMode = (gameMode === 't2' || gameMode === 't3') && !m.boss;
     t.userData.air = p.air;
-    t.userData.label.textContent = (p.em ? p.em + '\n' : '') + (p.st ? '💫 ' : '') + (p.id === myId ? '▼ você' : (teamMode ? (p.team === myTeam ? '🔵 ' : '🔴 ') : '') + p.n);
+    t.userData.label.textContent = (p.em ? p.em + '\n' : '') + (p.st ? '💫 ' : '') + (p.id === myId ? '▼ você' : (p.team === -1 ? '🦠 ' : teamMode ? (p.team === myTeam ? '🔵 ' : '🔴 ') : '') + p.n);
     t.userData.label.className = p.id === myId ? 'mine' : '';
   }
   for (const id of [...tornados.keys()]) if (!seen.has(id)) removeTornado(id);
   setGiant(m.giant);
+  $('bossBar').hidden = !m.boss;
+  if (m.boss) $('bossBar').firstElementChild.style.width = m.boss.hp / m.boss.max * 100 + '%';
+  $('roomBox').hidden = !m.code;
+  if (m.code) {
+    $('roomCode').textContent = m.code;
+    $('roomInfo').textContent = `${m.players.length} na sala · dono: ${m.host}`;
+    $('startRoom').hidden = m.host !== me.name;
+  }
   const mine = m.players.find(p => p.id === myId);
-  if (!mine) return;
+  // espectador ou eliminado: segue outro jogador
+  document.body.classList.toggle('dead', !!mine && !mine.a);
+  $('nextWatch').hidden = !!mine?.a;
+  if (!mine) {
+    const seen = spectated();
+    $('info').textContent = seen ? `👁 Assistindo ${seen.n}` : '👁 Assistindo';
+    $('big').textContent = '';
+    $('board').replaceChildren(el('b', 'PLACAR'), ...m.players.filter(p => !p.clone).sort((a, b) => b.r - a.r).slice(0, 5).map((p, i) => el('div', `${i + 1}. ${p.n}  ${p.r.toFixed(1)}`)));
+    drawRadar();
+    return;
+  }
   const cd = m.cd, beforeCd = onState.cd;
   onState.cd = cd;
   if (m.wait && m.wait !== beforeWait) sfx.count();
@@ -500,7 +564,7 @@ function onState(m) {
   if (before && (cd.pull > beforeCd.pull || cd.jump > beforeCd.jump || cd.clone > beforeCd.clone)) sfx.pull();
   if (wind) wind.gain.value = mine.a ? Math.min(0.9, 0.25 + mine.r * 0.05) : 0.05;
   $('info').textContent = `🌪️ ${mine.r.toFixed(1)}   ·   ${m.time == null ? `💀 ${mine.k}` : `⏱ ${Math.floor(m.time / 60)}:${String(m.time % 60).padStart(2, '0')}`}`;
-  $('big').textContent = m.lobby ? 'Esperando jogadores…' : m.wait ? m.wait : !mine.a ? 'Você foi engolido!' : '';
+  $('big').textContent = m.code ? '' : m.lobby ? 'Esperando jogadores…' : m.wait ? m.wait : !mine.a ? 'Você caiu!' : '';
   $('board').replaceChildren(el('b', 'PLACAR'), ...m.players.filter(p => !p.clone).sort((a, b) => b.r - a.r).slice(0, 5).map((p, i) => el('div', `${i + 1}. ${p.n}  ${p.r.toFixed(1)}`, null, p.id === myId ? 'mine' : '')));
   for (const [s, name] of SKILLS) {
     $(s).disabled = cd[s] > 0;
@@ -514,12 +578,12 @@ const SKILLS = [['dash', 'Arrancada', 'Space'], ['pull', 'Vórtice', 'KeyE'], ['
 const keys = new Set(), stick = { x: 0, z: 0, id: null };
 addEventListener('keydown', e => {
   if (!playing) return;
-  keys.add(e.code);
+  keys.add(e.code); sendInput();
   if (e.code === 'Space') e.preventDefault();
   const skill = SKILLS.find(k => k[2] === e.code);
   if (skill && !e.repeat) tx({ t: 'skill', s: skill[0] });
 });
-addEventListener('keyup', e => keys.delete(e.code));
+addEventListener('keyup', e => { keys.delete(e.code); sendInput(); });
 addEventListener('blur', () => keys.clear());
 for (const [s] of SKILLS) $(s).onpointerdown = () => tx({ t: 'skill', s });
 const knob = $('stick').firstElementChild;
@@ -532,12 +596,64 @@ function moveStick(e) {
 }
 $('stick').onpointerdown = e => { stick.id = e.pointerId; $('stick').setPointerCapture(e.pointerId); moveStick(e); };
 $('stick').onpointermove = moveStick;
-$('stick').onpointerup = $('stick').onpointercancel = () => { stick.id = null; stick.x = stick.z = 0; knob.style.transform = ''; };
-setInterval(() => {
-  if (!playing) return;
+function dropStick() { stick.id = null; stick.x = stick.z = 0; knob.style.transform = ''; }
+$('stick').onpointerup = $('stick').onpointercancel = dropStick;
+setInterval(() => playing && tx({ t: 'ping', c: performance.now() }), 1000);
+let mouse = null, sent = '', sentAt = 0;
+function direction() {
   const k = (...c) => c.some(x => keys.has(x)) ? 1 : 0;
-  tx({ t: 'input', x: stick.x + k('KeyD', 'ArrowRight') - k('KeyA', 'ArrowLeft'), z: stick.z + k('KeyS', 'ArrowDown') - k('KeyW', 'ArrowUp') });
-}, 50);
+  let x = stick.x + k('KeyD', 'ArrowRight') - k('KeyA', 'ArrowLeft'), z = stick.z + k('KeyS', 'ArrowDown') - k('KeyW', 'ArrowUp');
+  const mine = tornados.get(myId);
+  if (!x && !z && mouse && mine) { // segue o cursor
+    aim.setFromCamera({ x: mouse.x / innerWidth * 2 - 1, y: 1 - mouse.y / innerHeight * 2 }, camera);
+    if (aim.ray.intersectPlane(floor, hit)) {
+      const dx = hit.x - mine.position.x, dz = hit.z - mine.position.z, d = Math.hypot(dx, dz);
+      if (d > 0.8) { x = dx / d; z = dz / d; }
+    }
+  }
+  const l = Math.hypot(x, z);
+  return l > 1 ? { x: x / l, z: z / l } : { x, z };
+}
+// envia assim que muda (nao espera o proximo intervalo)
+function sendInput() {
+  if (!playing) return;
+  const d = direction(), text = d.x.toFixed(2) + d.z.toFixed(2), now = performance.now();
+  if (text === sent && now - sentAt < 100) return;
+  sent = text; sentAt = now;
+  tx({ t: 'input', x: d.x, z: d.z });
+}
+function predict(t, dt) {
+  const u = t.userData;
+  if (!u.alive || state?.wait) { t.position.x = u.x; t.position.z = u.z; u.pvx = u.pvz = 0; return; }
+  const d = direction(), mine = state.players.find(p => p.id === myId);
+  const speed = u.stun ? 0 : (30 - Math.min(u.r, 12)) * (mine?.turbo ? 1.6 : 1);
+  const ease = Math.min(1, dt * 10), ahead = Math.min(0.2, lag);
+  u.pvx = (u.pvx || 0) + (d.x * speed - (u.pvx || 0)) * ease;
+  u.pvz = (u.pvz || 0) + (d.z * speed - (u.pvz || 0)) * ease;
+  t.position.x += u.pvx * dt; t.position.z += u.pvz * dt;
+  // empurroes e arrancadas vem do servidor
+  if (Math.hypot(u.vx, u.vz) > speed * 1.3) { u.pvx = u.vx; u.pvz = u.vz; }
+  const ex = u.x + u.vx * ahead - t.position.x, ez = u.z + u.vz * ahead - t.position.z;
+  const fix = Math.hypot(ex, ez) > 14 ? 1 : Math.min(1, dt * 4);
+  t.position.x += ex * fix; t.position.z += ez * fix;
+}
+const aim = new THREE.Raycaster(), floor = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), hit = new THREE.Vector3();
+$('c').addEventListener('pointerdown', e => {
+  if (!playing) return;
+  if (e.pointerType === 'mouse') { if (e.button === 0) mouse = { x: e.clientX, y: e.clientY }; return; }
+  if (stick.id != null) return;
+  // o controle nasce onde o dedo tocar
+  Object.assign($('stick').style, { left: e.clientX - 55 + 'px', top: e.clientY - 55 + 'px', bottom: 'auto' });
+  stick.id = e.pointerId; $('c').setPointerCapture(e.pointerId); moveStick(e);
+});
+$('c').addEventListener('pointermove', e => { if (e.pointerType === 'mouse') { if (mouse) mouse = { x: e.clientX, y: e.clientY }; } else moveStick(e); });
+function release(e) {
+  if (e.pointerType === 'mouse') mouse = null;
+  else if (e.pointerId === stick.id) { dropStick(); $('stick').removeAttribute('style'); }
+}
+addEventListener('pointerup', release); addEventListener('pointercancel', release);
+addEventListener('blur', () => mouse = null);
+setInterval(sendInput, 33);
 
 /* ---------- animação ---------- */
 const clock = new THREE.Clock(), v = new THREE.Vector3(), look = new THREE.Vector3();
@@ -545,12 +661,19 @@ const showcase = makeTornado('xverde');
 showcase.scale.setScalar(4.2); showcase.userData.shield.visible = false; showcase.userData.label.remove();
 renderer.setAnimationLoop(() => {
   const dt = Math.min(clock.getDelta(), 0.05), now = clock.elapsedTime, ease = Math.min(1, dt * 12);
+  podium.forEach((d, i) => { // dancinha
+    d.t.userData.x = d.x + Math.sin(now * 3 + i * 2) * 1.2; d.t.userData.z = Math.cos(now * 3 + i * 2) * 0.6;
+    d.t.userData.r = 1.7 + Math.sin(now * 6 + i) * 0.15;
+    d.t.userData.air = Math.max(0, Math.sin(now * 2.2 + i * 1.7)) * 0.05;
+    d.t.position.y = d.h;
+  });
   for (const t of tornados.values()) {
     const u = t.userData;
-    t.position.x += (u.x - t.position.x) * ease; t.position.z += (u.z - t.position.z) * ease;
+    if (playing && t === tornados.get(myId)) predict(t, dt);
+    else { t.position.x += (u.x - t.position.x) * ease; t.position.z += (u.z - t.position.z) * ease; }
     const s = t.scale.x + (u.r - t.scale.x) * ease; t.scale.setScalar(s);
     animateTornado(t, dt, now);
-    t.position.y = u.air > 0 ? Math.sin(Math.min(1, u.air / 1.2) * Math.PI) * 9 : 0;
+    t.position.y = (u.air > 0 ? Math.sin(Math.min(1, u.air / 1.2) * Math.PI) * 9 : 0) + (podium.find(d => d.t === t)?.h || 0);
     v.set(t.position.x, s * 4.1 + t.position.y, t.position.z).project(camera);
     u.label.style.left = (v.x + 1) / 2 * innerWidth + 'px';
     u.label.style.top = (1 - v.y) / 2 * innerHeight + 'px';
@@ -575,17 +698,19 @@ renderer.setAnimationLoop(() => {
   }
   if (state) zone.scale.x = zone.scale.z = state.zone;
   zone.visible = playing;
-  const mine = playing && tornados.get(myId);
-  if (mine) {
+  const mine = playing && state && tornados.get(tornados.get(myId)?.visible ? myId : spectated()?.id);
+  if (podium.length) {
+    camera.position.set(0, 17, 34); look.set(0, 1, 0);
+  } else if (mine) {
     const d = 15 + mine.scale.x * 3.6;
-    camera.position.lerp(v.set(mine.position.x, d, mine.position.z + d * 1.05), Math.min(1, dt * 4));
-    look.lerp(v.set(mine.position.x, mine.scale.x * 1.2, mine.position.z), Math.min(1, dt * 6));
+    camera.position.lerp(v.set(mine.position.x, d, mine.position.z + d * 1.05), Math.min(1, dt * 8));
+    look.lerp(v.set(mine.position.x, mine.scale.x * 1.2, mine.position.z), Math.min(1, dt * 10));
   } else {
     camera.position.set(Math.sin(now * 0.05) * 26, 13, Math.cos(now * 0.05) * 26); look.set(0, 6, 0);
   }
   sun.target.position.copy(look); sun.position.set(look.x + 40, 70, look.z + 25);
   // tornado de vitrine atras do menu
-  if (!playing) {
+  if (!playing && !podium.length) {
     if (!showcase.parent) scene.add(showcase);
     animateTornado(showcase, dt, now);
     const skin = me?.skin || 'xverde';
@@ -600,3 +725,4 @@ renderer.setAnimationLoop(() => {
 });
 
 connect();
+
