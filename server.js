@@ -103,6 +103,8 @@ function sendMe(k) {
   const party = ws.party ? ws.party.map(w => get(w.key).name) : [];
   send(ws, {
     t: 'me', me: profile(k), friends: u.friends.map(card), requests: u.requests.map(card), top, party,
+    clan: u.clan || null, clans: clanRanking().slice(0, 10), myClan: clanRanking().find(c => c.name === u.clan) || null,
+    members: u.clan ? Object.values(db.users).filter(x => x.clan === u.clan).map(x => ({ name: x.name, pts: x.week?.id === week() ? x.week.pts : 0 })).sort((a, b) => b.pts - a.pts) : [],
     boxInfo: { price: BOX_PRICE, odds: BOX }, pass: Array.from({ length: PASS_MAX }, (_, i) => passReward(i + 1))
   });
 }
@@ -161,6 +163,8 @@ function makeItem(radius, map) {
 const RULES = {
   casual: { size: 100, time: Infinity, wait: 0, items: 260 },
   br: { size: 110, time: 180, wait: 15, items: 280 },
+  inf: { size: 80, time: 120, wait: 15, items: 200 },
+  boss: { size: 80, time: 180, wait: 10, items: 220 },
   ranked: { size: 70, time: 120, wait: 3, items: 150 },
   duel: { size: 70, time: 120, wait: 3, items: 150 },
   t2: { size: 90, time: 150, wait: 3, items: 220 },
@@ -168,13 +172,13 @@ const RULES = {
 };
 function createRoom(mode) {
   const r = RULES[mode], map = MAPS[Math.floor(Math.random() * MAPS.length)];
-  const room = { mode, map, size: r.size, zone: r.size, time: r.time, wait: r.wait, max: r.items, players: new Map(), items: new Map(), started: false, over: false, pending: [], meteors: [], clones: [], giant: null, nextEvent: 25 };
+  const room = { watchers: new Set(), mode, map, size: r.size, zone: r.size, time: r.time, wait: r.wait, max: r.items, players: new Map(), items: new Map(), started: false, over: false, pending: [], meteors: [], clones: [], giant: null, nextEvent: 25 };
   for (let i = 0; i < r.items; i++) { const it = makeItem(r.size, map); room.items.set(it.id, it); }
   rooms.add(room);
   return room;
 }
 
-const TIMERS = ['shield', 'turbo', 'magnet', 'pulling', 'stun', 'air', 'cd_dash', 'cd_pull', 'cd_zap', 'cd_clone', 'cd_jump'];
+const TIMERS = ['dashing', 'shield', 'turbo', 'magnet', 'pulling', 'stun', 'air', 'cd_dash', 'cd_pull', 'cd_zap', 'cd_clone', 'cd_jump'];
 function spawn(p, room) {
   Object.assign(p, spawnPoint(room.zone * 0.8), { r: 1.5, vx: 0, vz: 0, alive: true, dead: 0 });
   for (const k of TIMERS) p[k] = 0;
@@ -183,17 +187,30 @@ function spawn(p, room) {
 
 function join(ws, room, team) {
   leave(ws);
-  const p = { id: nextId++, ws, key: ws.key, ix: 0, iz: 0, coins: 0, kills: 0, played: 0, eaten: 0 };
+  const p = { id: nextId++, ws, key: ws.key, ix: 0, iz: 0, coins: 0, kills: 0, played: 0, eaten: 0, damage: 0 };
   p.team = team ?? p.id;
   spawn(p, room);
   if (room.mode === 'ranked' || room.mode === 'duel') { p.x = (room.players.size ? 1 : -1) * room.size * 0.5; p.z = 0; }
   if (team != null) { p.x = (team ? 1 : -1) * room.size * 0.5; p.z = ([...room.players.values()].filter(o => o.team === team).length - 1) * 8; }
   room.players.set(p.id, p);
   ws.room = room; ws.player = p;
-  send(ws, { t: 'joined', id: p.id, mode: room.mode, map: room.map, size: room.size, team: p.team, items: [...room.items.values()] });
+  send(ws, joinedMsg(room, p.id, p.team));
   notifyFriends(ws.key);
 }
 
+// espectadores
+function unwatch(ws) {
+  if (!ws.watching) return;
+  ws.watching.watchers.delete(ws);
+  ws.watching = null;
+}
+function endWatch(room) {
+  for (const w of room.watchers) { w.watching = null; send(w, { t: 'left' }); }
+  room.watchers.clear();
+}
+function joinedMsg(room, id, team) {
+  return { t: 'joined', id, mode: room.mode, map: room.map, size: room.size, team, items: [...room.items.values()] };
+}
 function unqueue(ws) {
   rankedQueue = rankedQueue.filter(w => w !== ws);
   for (const m of Object.keys(teamQueue)) teamQueue[m] = teamQueue[m].filter(g => !g.includes(ws));
@@ -202,6 +219,7 @@ const aliveTeams = room => new Set([...room.players.values()].filter(p => p.aliv
 
 function leave(ws) {
   unqueue(ws);
+  unwatch(ws);
   const room = ws.room, p = ws.player;
   if (!room) return;
   room.players.delete(p.id);
@@ -209,15 +227,34 @@ function leave(ws) {
   reward(p, false);
   const left = [...room.players.values()];
   // sair no meio de uma partida pode dar a vitoria a quem ficou
-  if (room.mode !== 'casual' && !room.over && left.length) {
-    const playingNow = room.started || room.mode !== 'br';
+  if (!['casual', 'inf', 'boss'].includes(room.mode) && !room.over && left.length) {
+    const playingNow = room.started || (room.mode !== 'br' && !room.code);
     if (playingNow && new Set(left.map(o => o.team)).size === 1) finish(room, left, p);
   }
-  if (!room.players.size) rooms.delete(room);
+  if (room.host === p.key && room.players.size) room.host = [...room.players.values()][0].key;
+  if (!room.players.size && rooms.has(room)) { rooms.delete(room); endWatch(room); }
   notifyFriends(ws.key);
   sendMe(ws.key);
 }
 
+const week = () => { const d = new Date(); d.setUTCDate(d.getUTCDate() - (d.getUTCDay() + 6) % 7); return d.toISOString().slice(0, 10); };
+function clanPoints(k, n) {
+  const u = get(k);
+  if (!u.clan) return;
+  if (u.week?.id !== week()) u.week = { id: week(), pts: 0 };
+  u.week.pts += n; mark(k);
+}
+function clanRanking() {
+  const total = new Map();
+  for (const u of Object.values(db.users)) {
+    if (!u.clan) continue;
+    const c = total.get(u.clan) || { name: u.clan, pts: 0, members: 0 };
+    c.members++;
+    if (u.week?.id === week()) c.pts += u.week.pts;
+    total.set(u.clan, c);
+  }
+  return [...total.values()].sort((a, b) => b.pts - a.pts);
+}
 function reward(p, won) {
   const u = get(p.key), c = Math.floor(p.coins);
   if (c > 0) { u.coins += c; p.coins -= c; mark(p.key); }
@@ -225,11 +262,15 @@ function reward(p, won) {
   p.rewarded = true;
   if (p.played < 20 && !won) return; // evita farmar entrando e saindo
   progress(p.key, 'play');
+  clanPoints(p.key, 1 + p.kills * 2 + (won && !p.private ? 10 : 0));
   addXp(p.key, 20 + p.kills * 5 + (won ? 30 : 0) + Math.min(30, Math.floor(p.eaten / 5)));
 }
 
 function finish(room, winners, leaver) {
   room.over = true;
+  const podium = [...room.players.values()]
+    .sort((a, b) => winners.includes(b) - winners.includes(a) || b.damage - a.damage || b.kills - a.kills || b.r - a.r)
+    .slice(0, 3).map(p => ({ n: get(p.key).name, skin: get(p.key).skin }));
   let delta = 0;
   if (room.mode === 'ranked' && winners.length === 1) {
     const loser = leaver || [...room.players.values()].find(p => p !== winners[0]);
@@ -242,21 +283,23 @@ function finish(room, winners, leaver) {
       if (leaver) sendMe(loser.key);
     }
   }
-  const bonus = { ranked: 40, br: 60, t2: 30, t3: 30, duel: 10, casual: 0 }[room.mode];
+  // sala privada nao da bonus de vitoria, para ninguem farmar combinando resultado
+  const bonus = room.code ? 0 : { ranked: 40, br: 60, inf: 30, boss: 60, t2: 30, t3: 30, duel: 10, casual: 0 }[room.mode];
   for (const p of winners) {
     get(p.key).coins += bonus; mark(p.key);
-    progress(p.key, 'win');
+    if (!room.code) progress(p.key, 'win');
   }
   const names = winners.map(p => get(p.key).name).join(', ');
+  for (const p of room.players.values()) { p.private = !!room.code; reward(p, winners.includes(p)); }
   for (const p of [...room.players.values()]) {
     const won = winners.includes(p);
-    reward(p, won);
-    send(p.ws, { t: 'over', mode: room.mode, winner: names || null, delta, won });
+    send(p.ws, { t: 'over', mode: room.mode, winner: names || null, delta, won, podium });
     p.ws.room = p.ws.player = null;
     notifyFriends(p.key); sendMe(p.key);
   }
   room.players.clear();
   rooms.delete(room);
+  endWatch(room);
 }
 
 function shrink(p, factor) {
@@ -265,8 +308,8 @@ function shrink(p, factor) {
 }
 
 function worldEvents(room, list, dt, events) {
-  if (room.mode !== 'casual' && room.mode !== 'br') return;
-  room.nextEvent -= dt;
+  if (!['casual', 'br', 'boss'].includes(room.mode)) return;
+  if (room.mode !== 'boss') room.nextEvent -= dt;
   if (room.nextEvent <= 0) {
     room.nextEvent = 35;
     if (Math.random() < 0.5) {
@@ -295,29 +338,80 @@ function worldEvents(room, list, dt, events) {
   }
 }
 
+const MIN_PLAYERS = { br: 2, inf: 2, boss: 1 };
+function begin(room, list, events) {
+  if (room.mode === 'inf' || room.mode === 'boss') list.forEach(p => p.team = 0); // do mesmo lado nao se engolem
+  if (room.mode === 'boss') list.forEach(p => p.r = 3.6); // aguenta tres pancadas
+  if (room.mode === 'inf') infect(list[crypto.randomInt(list.length)], events);
+  if (room.mode === 'boss') {
+    const hp = 1200 + 1100 * list.length;
+    room.boss = { x: 0, z: -room.size * 0.85, hp, max: hp, meteor: 8 }; // nasce na borda
+    events.push({ e: 'alert', msg: '🌀 O furacão chegou! Absorva objetos e dê arrancada nele' });
+  }
+}
+function infect(p, events) {
+  p.team = -1; p.shield = 0; p.stun = 1;
+  events.push({ e: 'alert', msg: `🦠 ${get(p.key).name} foi infectado!` });
+}
+function bossFight(room, list, dt, events) {
+  const b = room.boss;
+  const target = list.filter(p => p.alive).sort((a, c) => Math.hypot(a.x - b.x, a.z - b.z) - Math.hypot(c.x - b.x, c.z - b.z))[0];
+  if (target) {
+    const dx = target.x - b.x, dz = target.z - b.z, d = Math.hypot(dx, dz) || 1;
+    b.x += dx / d * 7 * dt; b.z += dz / d * 7 * dt;
+  }
+  b.meteor -= dt;
+  if (b.meteor <= 0) {
+    b.meteor = 7;
+    for (const p of list) if (p.alive) { room.meteors.push({ x: p.x, z: p.z, t: 2.5 }); events.push({ e: 'mark', x: p.x, z: p.z, t: 2.5 }); }
+  }
+  for (const p of list) {
+    if (!p.alive) {
+      // um colega por perto levanta na hora
+      const friend = list.find(o => o.alive && Math.hypot(o.x - p.x, o.z - p.z) < o.r + 2);
+      if (friend) { p.alive = true; p.r = 2; p.shield = 3; events.push({ e: 'alert', msg: `💚 ${get(friend.key).name} levantou ${get(p.key).name}` }); }
+      continue;
+    }
+    if (Math.hypot(p.x - b.x, p.z - b.z) > 9 + p.r * 0.6) continue;
+    if (p.dashing > 0) {
+      p.dashing = 0; b.hp -= p.r * 10; p.damage += p.r * 10; p.shield = Math.max(p.shield, 1);
+      const d = Math.hypot(p.x - b.x, p.z - b.z) || 1;
+      p.vx = (p.x - b.x) / d * 80; p.vz = (p.z - b.z) / d * 80;
+      events.push({ e: 'zap', x: b.x, z: b.z });
+    } else if (p.shield <= 0 && p.air <= 0) {
+      // pancada: empurra, encolhe e da um instante de protecao; pequeno demais, cai
+      const d = Math.hypot(p.x - b.x, p.z - b.z) || 1;
+      p.vx = (p.x - b.x) / d * 90; p.vz = (p.z - b.z) / d * 90; p.shield = 1.5;
+      if (p.r <= 1.8) { p.r = 1.5; p.alive = false; p.dead = 8; } else p.r *= 0.7;
+    }
+  }
+}
+
 function step(room, dt) {
   const events = [], list = [...room.players.values()];
   if (room.wait > 0) {
-    if (room.mode !== 'br' || list.length >= 2) room.wait -= dt;
-    else room.wait = RULES.br.wait;
+    if (room.code && !room.go) return events; // sala privada: espera o dono
+    const min = MIN_PLAYERS[room.mode] || 0;
+    if (list.length >= min) room.wait -= dt;
+    else room.wait = RULES[room.mode].wait;
     return events;
   }
-  room.started = true;
+  if (!room.started) { room.started = true; begin(room, list, events); }
   room.time -= dt;
-  if (room.mode !== 'casual') room.zone = room.size * Math.max(0.2, Math.min(1, room.time / (RULES[room.mode].time * 0.85)));
+  if (room.mode !== 'casual' && room.mode !== 'boss') room.zone = room.size * Math.max(0.2, Math.min(1, room.time / (RULES[room.mode].time * 0.85)));
 
   for (const p of list) {
     p.played += dt;
-    if (!p.alive) { p.dead -= dt; if (p.dead <= 0 && room.mode === 'casual') spawn(p, room); continue; }
+    if (!p.alive) { p.dead -= dt; if (p.dead <= 0 && (room.mode === 'casual' || room.mode === 'boss')) spawn(p, room); continue; }
     for (const k of TIMERS) p[k] = Math.max(0, p[k] - dt);
-    const speed = (26 - Math.min(p.r, 12)) * (p.turbo > 0 ? 1.6 : 1) * (p.stun > 0 ? 0 : 1);
-    const ease = Math.min(1, dt * 5);
+    const speed = (30 - Math.min(p.r, 12)) * (p.turbo > 0 ? 1.6 : 1) * (p.stun > 0 ? 0 : 1) * (p.team === -1 ? 1.12 : 1);
+    const ease = Math.min(1, dt * 10); // quanto maior, mais rapido acelera e freia
     p.vx += (p.ix * speed - p.vx) * ease;
     p.vz += (p.iz * speed - p.vz) * ease;
     p.x += p.vx * dt; p.z += p.vz * dt;
     const d = Math.hypot(p.x, p.z);
     if (d > room.zone) {
-      if (room.mode === 'casual') { p.x *= room.zone / d; p.z *= room.zone / d; }
+      if (room.mode === 'casual' || room.mode === 'boss') { p.x *= room.zone / d; p.z *= room.zone / d; }
       else p.r = Math.max(1, p.r - dt * 0.8); // fora da zona voce encolhe
     }
     if (p.air > 0) continue; // pulando
@@ -334,6 +428,7 @@ function step(room, dt) {
       else {
         p.r = Math.min(18, Math.sqrt(p.r * p.r + VALUE[it.type]));
         p.coins += VALUE[it.type] * 0.2; ate++; p.eaten++;
+        if (room.boss) { room.boss.hp -= VALUE[it.type] * 0.5; p.damage += VALUE[it.type] * 0.5; }
         if (it.type === 3) progress(p.key, 'house');
       }
     }
@@ -341,6 +436,7 @@ function step(room, dt) {
   }
 
   worldEvents(room, list, dt, events);
+  if (room.boss) bossFight(room, list, dt, events);
 
   for (const c of room.clones) { c.t -= dt; c.x += c.vx * dt; c.z += c.vz * dt; }
   room.clones = room.clones.filter(c => c.t > 0 && !list.some(p => p.alive && p.team !== c.team && Math.hypot(p.x - c.x, p.z - c.z) < p.r + 1));
@@ -351,6 +447,11 @@ function step(room, dt) {
     if (b.r > a.r) [a, b] = [b, a];
     const d = Math.hypot(a.x - b.x, a.z - b.z);
     if (d > a.r + b.r * 0.3) continue;
+    if (room.mode === 'inf') {
+      const sick = a.team === -1 ? a : b, healthy = sick === a ? b : a;
+      if (healthy.shield <= 0) { infect(healthy, events); sick.kills++; progress(sick.key, 'kill'); }
+      continue;
+    }
     if (a.r > b.r * 1.15 && b.shield <= 0) {
       b.alive = false; b.dead = 3;
       a.r = Math.min(18, Math.sqrt(a.r * a.r + b.r * b.r * 0.6));
@@ -359,7 +460,7 @@ function step(room, dt) {
       events.push({ e: 'kill', a: get(a.key).name, b: get(b.key).name });
     } else { // ricochete
       const nx = (a.x - b.x) / (d || 1), nz = (a.z - b.z) / (d || 1);
-      a.vx += nx * 25; a.vz += nz * 25; b.vx -= nx * 25; b.vz -= nz * 25;
+      a.vx += nx * 45; a.vz += nz * 45; b.vx -= nx * 45; b.vz -= nz * 45;
     }
   }
 
@@ -369,7 +470,15 @@ function step(room, dt) {
     events.push({ e: 'new', item: it });
   }
 
-  if (room.mode !== 'casual') {
+  if (room.mode === 'boss') {
+    if (room.boss.hp <= 0) events.push({ e: 'end', winners: list });
+    else if (room.time <= 0 || list.every(p => !p.alive)) events.push({ e: 'end', winners: [] });
+  } else if (room.mode === 'inf') {
+    const healthy = list.filter(p => p.team !== -1);
+    if (!healthy.length) events.push({ e: 'end', winners: list.filter(p => p.kills > 0) });
+    else if (healthy.length === list.length) infect(list[crypto.randomInt(list.length)], events); // o infectado saiu
+    else if (room.time <= 0) events.push({ e: 'end', winners: healthy });
+  } else if (room.mode !== 'casual') {
     if (aliveTeams(room).size <= 1) events.push({ e: 'end', winners: list.filter(p => aliveTeams(room).has(p.team)) });
     else if (room.time <= 0) {
       const score = new Map();
@@ -389,21 +498,23 @@ function loop() {
     const events = step(room, TICK);
     const end = events.find(e => e.e === 'end');
     room.pending = room.pending.concat(events.filter(e => e.e !== 'end'));
-    if (frame % 2 && !end) continue;
-    const now = Date.now();
+        const now = Date.now();
     const view = p => ({
-      id: p.id, n: get(p.key).name, skin: get(p.key).skin, team: p.team, x: +p.x.toFixed(2), z: +p.z.toFixed(2), r: +p.r.toFixed(2),
-      a: p.alive, sh: p.shield > 0, pu: p.pulling > 0, st: p.stun > 0, air: +p.air.toFixed(2), k: p.kills, em: p.emoteUntil > now ? p.emote : null
+      id: p.id, vx: +p.vx.toFixed(1), vz: +p.vz.toFixed(1), n: get(p.key).name, skin: get(p.key).skin, team: p.team, x: +p.x.toFixed(2), z: +p.z.toFixed(2), r: +p.r.toFixed(2),
+      a: p.alive, sh: p.shield > 0, pu: p.pulling > 0, st: p.stun > 0, turbo: p.turbo > 0, air: +p.air.toFixed(2), k: p.kills, em: p.emoteUntil > now ? p.emote : null
     });
     const players = [...room.players.values()].map(view);
     for (const c of room.clones) players.push({ id: c.id, n: c.n, skin: c.skin, team: c.team, x: +c.x.toFixed(2), z: +c.z.toFixed(2), r: c.r, a: true, clone: true, air: 0, k: 0 });
     const msg = {
       t: 's', zone: +room.zone.toFixed(1), time: room.time === Infinity ? null : Math.ceil(room.time), wait: Math.ceil(Math.max(0, room.wait)),
-      lobby: room.mode === 'br' && !room.started && room.players.size < 2,
-      giant: room.giant && { x: +room.giant.x.toFixed(1), z: +room.giant.z.toFixed(1) },
+      lobby: !room.started && room.players.size < (MIN_PLAYERS[room.mode] || 0),
+      giant: (room.boss || room.giant) && { x: +(room.boss || room.giant).x.toFixed(1), z: +(room.boss || room.giant).z.toFixed(1) },
+      boss: room.boss && { hp: Math.max(0, Math.ceil(room.boss.hp)), max: room.boss.max },
+      code: room.code && !room.go ? room.code : null, host: room.host ? get(room.host)?.name : null,
       events: room.pending, players
     };
     room.pending = [];
+    for (const w of room.watchers) send(w, msg);
     for (const p of room.players.values()) {
       msg.cd = { dash: Math.ceil(p.cd_dash), pull: Math.ceil(p.cd_pull), zap: Math.ceil(p.cd_zap), clone: Math.ceil(p.cd_clone), jump: Math.ceil(p.cd_jump) };
       send(p.ws, msg);
@@ -414,7 +525,12 @@ function loop() {
 
 function useSkill(room, p, s) {
   if (!['dash', 'pull', 'zap', 'clone', 'jump'].includes(s) || p['cd_' + s] > 0 || p.stun > 0) return;
-  if (s === 'dash') { p.vx += p.ix * 70; p.vz += p.iz * 70; p.cd_dash = 5; }
+  if (s === 'dash') {
+    p.dashing = 0.6;
+    let x = p.ix, z = p.iz;
+    if (!x && !z) { const l = Math.hypot(p.vx, p.vz) || 1; x = p.vx / l; z = p.vz / l; } // parado: segue o embalo
+    p.vx += x * 130; p.vz += z * 130; p.cd_dash = 5;
+  }
   if (s === 'pull') { p.pulling = 1.5; p.cd_pull = 12; }
   if (s === 'jump') { p.air = 1.2; p.cd_jump = 8; }
   if (s === 'clone') {
@@ -456,7 +572,7 @@ function enterOpen(ws, mode, max) {
   const group = partyOf(ws);
   if (ws.room?.mode === mode) return;
   group.forEach(leave);
-  const room = [...rooms].find(r => r.mode === mode && (mode === 'casual' || !r.started) && r.players.size + group.length <= max) || createRoom(mode);
+  const room = [...rooms].find(r => r.mode === mode && !r.code && (mode === 'casual' || !r.started) && r.players.size + group.length <= max) || createRoom(mode);
   group.forEach(w => join(w, room));
 }
 function queueTeam(ws, mode) {
@@ -521,6 +637,53 @@ const handlers = {
   },
   casual(ws) { enterOpen(ws, 'casual', 12); },
   br(ws) { enterOpen(ws, 'br', 12); },
+  inf(ws) { enterOpen(ws, 'inf', 12); },
+  boss(ws) { enterOpen(ws, 'boss', 8); },
+  createRoom(ws, m) {
+    if (!['casual', 'br', 'inf', 'boss'].includes(m.mode) || !leader(ws)) return;
+    const group = [...partyOf(ws)];
+    group.forEach(leave);
+    const room = createRoom(m.mode);
+    do room.code = Array.from({ length: 5 }, () => 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'[crypto.randomInt(31)]).join('');
+    while ([...rooms].some(r => r !== room && r.code === room.code));
+    room.host = ws.key;
+    if (m.mode === 'casual') room.go = true; else room.wait = 3;
+    group.forEach(w => join(w, room));
+    if (m.mode === 'casual') toast(ws, 'Código da sala: ' + room.code);
+  },
+  joinRoom(ws, m) {
+    const code = String(m.code || '').trim().toUpperCase();
+    const n = (ws.codeTries = (ws.codeTries || 0) + 1);
+    if (n > 30) return toast(ws, 'Muitas tentativas, reconecte');
+    const room = code && [...rooms].find(r => r.code === code);
+    if (!room) return toast(ws, 'Sala não encontrada');
+    if (ws.room === room) return;
+    if (room.players.size >= 12) return toast(ws, 'Sala cheia');
+    if (room.started && room.mode !== 'casual') return toast(ws, 'A partida já começou');
+    ws.codeTries = 0;
+    join(ws, room);
+  },
+  startRoom(ws) {
+    const room = ws.room;
+    if (!room?.code || room.host !== ws.key) return;
+    if (room.players.size < (MIN_PLAYERS[room.mode] || 1)) return toast(ws, 'Falta mais gente na sala');
+    room.go = true;
+  },
+  watch(ws, m) {
+    const k = String(m.name || '').toLowerCase(), room = online.get(k)?.room;
+    if (!get(ws.key).friends.includes(k) || !room) return toast(ws, 'Esse amigo não está em partida');
+    leave(ws);
+    ws.watching = room; room.watchers.add(ws);
+    send(ws, joinedMsg(room, 0, null));
+  },
+  joinClan(ws, m) {
+    const name = String(m.name || '').trim().toUpperCase(), u = get(ws.key);
+    if (!/^[A-Z0-9_]{3,12}$/.test(name)) return toast(ws, 'Clã: 3 a 12 letras, números ou _');
+    if (u.clan === name) return;
+    if (Object.values(db.users).filter(x => x.clan === name).length >= 20) return toast(ws, 'Clã cheio (20)');
+    u.clan = name; u.week = { id: week(), pts: 0 }; mark(ws.key); sendMe(ws.key);
+  },
+  leaveClan(ws) { const u = get(ws.key); delete u.clan; delete u.week; mark(ws.key); sendMe(ws.key); },
   t2(ws) { queueTeam(ws, 't2'); },
   t3(ws) { queueTeam(ws, 't3'); },
   ranked(ws) {
@@ -553,6 +716,7 @@ const handlers = {
     send(ws, { t: 'box', skin, rarity: rarity[0], dup });
     sendMe(ws.key);
   },
+  ping(ws, m) { send(ws, { t: 'pong', c: Number(m.c) || 0 }); },
   input(ws, m) {
     const p = ws.player;
     if (!p) return;
