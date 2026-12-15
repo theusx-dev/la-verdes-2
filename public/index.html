@@ -3,14 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
-<title>xverdes</title>
+<title>xverdes2</title>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
 <canvas id="c"></canvas>
 
 <section id="auth" class="panel">
-  <h1>x<b>verdes</b></h1>
+  <h1>x<b>verdes2</b></h1>
   <p>Batalha de tornados ao vivo. Cresça, engula e suba de liga.</p>
   <form id="authForm">
     <input id="name" placeholder="Nome de jogador" maxlength="16" autocomplete="username" required>
@@ -22,7 +22,7 @@
 </section>
 
 <section id="menu" class="panel wide" hidden>
-  <header><h1>x<b>verdes</b></h1><div id="stats"></div></header>
+  <header><h1>x<b>verdes2</b></h1><div id="stats"></div></header>
   <div class="league"><div><i id="bar"></i></div><small id="next"></small></div>
   <div class="modes">
     <button id="casual">Casual<small>Arena aberta</small></button>
@@ -30,6 +30,13 @@
     <button id="br">Battle Royale<small>Último vivo vence</small></button>
     <button id="t2">2v2<small>Times</small></button>
     <button id="t3">3v3<small>Times</small></button>
+    <button id="inf">Infecção<small>Fuja do contágio</small></button>
+    <button id="boss">Chefão<small>Todos contra o furacão</small></button>
+  </div>
+  <div class="private">
+    <select id="roomMode"><option value="casual">Casual</option><option value="br">Battle Royale</option><option value="inf">Infecção</option><option value="boss">Chefão</option></select>
+    <button id="createRoom">Criar sala</button>
+    <form id="codeForm"><input id="code" placeholder="Código" maxlength="5"><button>Entrar</button></form>
   </div>
   <div id="party" hidden></div>
   <div id="mission"></div>
@@ -38,6 +45,7 @@
     <button data-tab="skins">Skins</button>
     <button data-tab="boxes">Caixas</button>
     <button data-tab="passTab">Passe</button>
+    <button data-tab="clan">Clã</button>
     <button data-tab="top">Ranking</button>
   </nav>
   <div id="boxes" class="tab" hidden>
@@ -46,6 +54,11 @@
     <p id="boxResult"></p>
     <ul id="odds"></ul>
     <small>Só com moedas ganhas jogando. Repetida vira 50 moedas.</small>
+  </div>
+  <div id="clan" class="tab" hidden>
+    <form id="clanForm"><input id="clanName" placeholder="Nome do clã" maxlength="12"><button>Criar ou entrar</button></form>
+    <div id="clanMine"><b id="clanTitle"></b><ul id="members"></ul><button id="clanLeave" class="alt">Sair do clã</button></div>
+    <h3>Ranking da semana</h3><ol id="clanRank"></ol>
   </div>
   <div id="passTab" class="tab" hidden><p id="passInfo"></p><ul id="passList"></ul></div>
   <div id="friends" class="tab">
@@ -76,6 +89,9 @@
   <div id="feed"></div>
   <div id="big"></div>
   <div id="alert" hidden></div>
+  <div id="bossBar" hidden><i></i></div>
+  <div id="roomBox" hidden><small>Código da sala</small><b id="roomCode"></b><span id="roomInfo"></span><button id="startRoom">Começar</button></div>
+  <button id="nextWatch" hidden>Próximo jogador ▶</button>
   <button id="exit">Sair</button>
   <div id="emotes"></div>
   <div id="skills">
@@ -92,7 +108,7 @@
 <section id="help" class="panel" hidden>
   <h2>Como jogar</h2>
   <ul>
-    <li>🕹️ Mova com WASD, setas ou o controle na tela</li>
+    <li>🕹️ Mova com WASD, setas ou segurando o mouse. No celular, arraste o dedo</li>
     <li>🌳 Absorva objetos para crescer</li>
     <li>🌪️ Engula tornados 15% menores que você</li>
     <li>⚡ Espaço: arrancada · E: vórtice · Q: raio · R: clone · F: pulo</li>
