@@ -165,6 +165,7 @@ function makeItem(radius, map, ratio = 1) {
 
 const RULES = {
   casual: { size: 100, time: Infinity, wait: 0, items: 260 },
+  livre: { size: 100, time: Infinity, wait: 0, items: 260 },
   br: { size: 110, time: 180, wait: 15, items: 280 },
   inf: { size: 80, time: 120, wait: 15, items: 200 },
   boss: { size: 80, time: 180, wait: 10, items: 220 },
@@ -173,6 +174,11 @@ const RULES = {
   t2: { size: 90, time: 150, wait: 3, items: 220 },
   t3: { size: 100, time: 180, wait: 3, items: 260 }
 };
+// arenas abertas: sem tempo, sem vencedor e com renascimento
+const isOpen = mode => mode === 'casual' || mode === 'livre';
+const MAX_R = 18; // tamanho maximo do tornado (o modo 'livre' nao tem limite)
+const capSize = (room, r) => room.mode === 'livre' ? r : Math.min(MAX_R, r);
+
 function createRoom(mode) {
   const r = RULES[mode], map = MAPS[Math.floor(Math.random() * MAPS.length)];
   const room = { watchers: new Set(), mode, map, size: r.size, zone: r.size, time: r.time, wait: r.wait, max: r.items, players: new Map(), items: new Map(), started: false, over: false, pending: [], meteors: [], clones: [], giant: null, wave: null, nextEvent: 25 };
@@ -231,7 +237,7 @@ function leave(ws) {
   if (room.training && ![...room.players.values()].some(o => !o.bot)) closeTraining(room);
   const left = [...room.players.values()];
   // sair no meio de uma partida pode dar a vitoria a quem ficou
-  if (!['casual', 'inf', 'boss'].includes(room.mode) && !room.over && rooms.has(room) && left.length) {
+  if (!['casual', 'livre', 'inf', 'boss'].includes(room.mode) && !room.over && rooms.has(room) && left.length) {
     const playingNow = room.started || (room.mode !== 'br' && !room.code);
     if (playingNow && new Set(left.map(o => o.team)).size === 1) finish(room, left, p);
   }
@@ -289,7 +295,7 @@ function finish(room, winners, leaver) {
     }
   }
   // sala privada nao da bonus de vitoria, para ninguem farmar combinando resultado
-  const bonus = room.code || room.training ? 0 : { ranked: 40, br: 60, inf: 30, boss: 60, t2: 30, t3: 30, duel: 10, casual: 0 }[room.mode];
+  const bonus = room.code || room.training ? 0 : { ranked: 40, br: 60, inf: 30, boss: 60, t2: 30, t3: 30, duel: 10, casual: 0, livre: 0 }[room.mode];
   for (const p of winners) {
     get(p.key).coins += bonus; mark(p.key);
     if (!room.code) progress(p.key, 'win');
@@ -314,7 +320,7 @@ function shrink(p, factor) {
 }
 
 function worldEvents(room, list, dt, events) {
-  if (!['casual', 'br', 'boss'].includes(room.mode)) return;
+  if (!['casual', 'livre', 'br', 'boss'].includes(room.mode)) return;
   if (room.mode !== 'boss') room.nextEvent -= dt;
   if (room.nextEvent <= 0) {
     room.nextEvent = 35;
@@ -420,11 +426,11 @@ function step(room, dt) {
   }
   if (!room.started) { room.started = true; begin(room, list, events); }
   room.time -= dt;
-  if (room.mode !== 'casual' && room.mode !== 'boss') room.zone = room.size * Math.max(0.2, Math.min(1, room.time / (RULES[room.mode].time * 0.85)));
+  if (!isOpen(room.mode) && room.mode !== 'boss') room.zone = room.size * Math.max(0.2, Math.min(1, room.time / (RULES[room.mode].time * 0.85)));
 
   for (const p of list) {
     p.played += dt;
-    if (!p.alive) { p.dead -= dt; if (p.dead <= 0 && (room.mode === 'casual' || room.mode === 'boss')) spawn(p, room); continue; }
+    if (!p.alive) { p.dead -= dt; if (p.dead <= 0 && (isOpen(room.mode) || room.mode === 'boss')) spawn(p, room); continue; }
     for (const k of TIMERS) p[k] = Math.max(0, p[k] - dt);
     if (p.bot) think(room, p, list, dt);
     const speed = (30 - Math.min(p.r, 12)) * (p.turbo > 0 ? 1.6 : 1) * (p.stun > 0 ? 0 : 1) * (p.team === -1 ? 1.12 : 1);
@@ -434,7 +440,7 @@ function step(room, dt) {
     p.x += p.vx * dt; p.z += p.vz * dt;
     const d = Math.hypot(p.x, p.z);
     if (d > room.zone) {
-      if (room.mode === 'casual' || room.mode === 'boss') { p.x *= room.zone / d; p.z *= room.zone / d; }
+      if (isOpen(room.mode) || room.mode === 'boss') { p.x *= room.zone / d; p.z *= room.zone / d; }
       else p.r = Math.max(Math.min(p.r, 1), p.r - dt * 0.8); // fora da zona voce encolhe
     }
     if (p.air > 0) continue; // pulando
@@ -449,7 +455,7 @@ function step(room, dt) {
       else if (it.type === 5) p.shield = 6;
       else if (it.type === 6) p.magnet = 8;
       else {
-        p.r = Math.sqrt(p.r * p.r + VALUE[it.type]);
+        p.r = capSize(room, Math.sqrt(p.r * p.r + VALUE[it.type]));
         p.coins += VALUE[it.type] * 0.2; ate++; p.eaten++;
         if (room.boss) { room.boss.hp -= VALUE[it.type] * 0.5; p.damage += VALUE[it.type] * 0.5; }
         if (it.type === 3) progress(p.key, 'house');
@@ -479,7 +485,7 @@ function step(room, dt) {
       // o maior vai sugando o menor ate ele sumir; da para escapar se sair a tempo
       const before = b.r, nx = (a.x - b.x) / (d || 1), nz = (a.z - b.z) / (d || 1);
       b.r = Math.max(0, b.r - (1.2 + a.r * 0.15) * dt);
-      a.r = Math.sqrt(a.r * a.r + (before * before - b.r * b.r) * 0.6);
+      a.r = capSize(room, Math.sqrt(a.r * a.r + (before * before - b.r * b.r) * 0.6));
       b.vx += nx * 60 * dt; b.vz += nz * 60 * dt;
       b.drained = 0.2;
       if (b.r <= 0.15) {
@@ -511,7 +517,7 @@ function step(room, dt) {
     if (!healthy.length) events.push({ e: 'end', winners: list.filter(p => p.kills > 0) });
     else if (healthy.length === list.length) infect(list[crypto.randomInt(list.length)], events); // o infectado saiu
     else if (room.time <= 0) events.push({ e: 'end', winners: healthy });
-  } else if (room.mode !== 'casual') {
+  } else if (!isOpen(room.mode)) {
     if (aliveTeams(room).size <= 1) events.push({ e: 'end', winners: list.filter(p => aliveTeams(room).has(p.team)) });
     else if (room.time <= 0) {
       const score = new Map();
@@ -643,7 +649,7 @@ function enterOpen(ws, mode, max) {
   const group = partyOf(ws);
   if (ws.room?.mode === mode) return;
   group.forEach(leave);
-  const room = [...rooms].find(r => r.mode === mode && !r.code && !r.training && (mode === 'casual' || !r.started) && r.players.size + group.length <= max) || createRoom(mode);
+  const room = [...rooms].find(r => r.mode === mode && !r.code && !r.training && (isOpen(mode) || !r.started) && r.players.size + group.length <= max) || createRoom(mode);
   group.forEach(w => join(w, room));
 }
 function queueTeam(ws, mode) {
@@ -707,34 +713,35 @@ const handlers = {
     if (key) login(ws, key); else send(ws, { t: 'logout' });
   },
   casual(ws) { enterOpen(ws, 'casual', 12); },
+  livre(ws) { enterOpen(ws, 'livre', 12); },
   br(ws) { enterOpen(ws, 'br', 12); },
   inf(ws) { enterOpen(ws, 'inf', 12); },
   boss(ws) { enterOpen(ws, 'boss', 8); },
   bots(ws, m) {
-    const mode = ['casual', 'br', 'duel'].includes(m.mode) ? m.mode : 'casual';
+    const mode = ['casual', 'livre', 'br', 'duel'].includes(m.mode) ? m.mode : 'casual';
     const level = Object.prototype.hasOwnProperty.call(LEVELS, m.level) ? m.level : 'medio';
     if (!leader(ws)) return;
     const group = [...partyOf(ws)];
     if (mode === 'duel' && group.length > 1) return toast(ws, 'O 1v1 contra bot é só sozinho');
     group.forEach(leave);
     const room = createRoom(mode);
-    room.training = true; room.level = level; room.wait = mode === 'casual' ? 0 : 3;
+    room.training = true; room.level = level; room.wait = isOpen(mode) ? 0 : 3;
     group.forEach(w => { join(w, room); w.player.training = true; });
     const n = mode === 'duel' ? 1 : 7 - group.length + 1;
     for (let i = 0; i < Math.min(n, BOT_NAMES.length); i++) addBot(room, i);
     room.botKeys = [...room.players.values()].filter(p => p.bot).map(p => p.key);
   },
   createRoom(ws, m) {
-    if (!['casual', 'br', 'inf', 'boss'].includes(m.mode) || !leader(ws)) return;
+    if (!['casual', 'livre', 'br', 'inf', 'boss'].includes(m.mode) || !leader(ws)) return;
     const group = [...partyOf(ws)];
     group.forEach(leave);
     const room = createRoom(m.mode);
     do room.code = Array.from({ length: 5 }, () => 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'[crypto.randomInt(31)]).join('');
     while ([...rooms].some(r => r !== room && r.code === room.code));
     room.host = ws.key;
-    if (m.mode === 'casual') room.go = true; else room.wait = 3;
+    if (isOpen(m.mode)) room.go = true; else room.wait = 3;
     group.forEach(w => join(w, room));
-    if (m.mode === 'casual') toast(ws, 'Código da sala: ' + room.code);
+    if (isOpen(m.mode)) toast(ws, 'Código da sala: ' + room.code);
   },
   joinRoom(ws, m) {
     const code = String(m.code || '').trim().toUpperCase();
@@ -744,7 +751,7 @@ const handlers = {
     if (!room) return toast(ws, 'Sala não encontrada');
     if (ws.room === room) return;
     if (room.players.size >= 12) return toast(ws, 'Sala cheia');
-    if (room.started && room.mode !== 'casual') return toast(ws, 'A partida já começou');
+    if (room.started && !isOpen(room.mode)) return toast(ws, 'A partida já começou');
     ws.codeTries = 0;
     join(ws, room);
   },
