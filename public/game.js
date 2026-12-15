@@ -727,5 +727,4 @@ renderer.setAnimationLoop(() => {
 
 connect();
 
-connect();
 
